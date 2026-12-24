@@ -1,6 +1,6 @@
 name: Auto-release on new yt-dlp
 
-# Daily check: if yt-dlp published a new stable release since the version
+# Weekly check: if yt-dlp published a new stable release since the version
 # recorded in tested-yt-dlp-version.txt, install that exact yt-dlp here in
 # CI (never bundled into the plugin), run the plugin contract test against
 # a public video, and if it passes publish a new plugin patch release.
@@ -13,8 +13,8 @@ name: Auto-release on new yt-dlp
 
 on:
   schedule:
-    # Daily at 03:17 UTC (off the hour to avoid the schedule rush).
-    - cron: "17 3 * * *"
+    # Weekly on Monday at 03:17 UTC (off the hour to avoid the schedule rush).
+    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       force:
