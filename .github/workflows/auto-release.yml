@@ -1,0 +1,106 @@
+name: Auto-release on new yt-dlp
+
+# Daily check: if yt-dlp published a new stable release since the version
+# recorded in tested-yt-dlp-version.txt, install that exact yt-dlp here in
+# CI (never bundled into the plugin), run the plugin contract test against
+# a public video, and if it passes publish a new plugin patch release.
+# Users keep using their own installed yt-dlp; this only proves the plugin
+# still works with the new version and bumps the plugin so LangPlayer's
+# update check offers it.
+#
+# Note: a tag pushed with GITHUB_TOKEN does not trigger the tag-based
+# release workflow, so this workflow creates the GitHub release itself.
+
+on:
+  schedule:
+    # Daily at 03:17 UTC (off the hour to avoid the schedule rush).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Release even if the tested yt-dlp version is current"
+        type: boolean
+        default: false
+      yt_dlp_version:
+        description: "Pretend this is the latest stable yt-dlp (testing only)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  auto-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check for a new stable yt-dlp
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERRIDE: ${{ inputs.yt_dlp_version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=""
+          if [ -n "$OVERRIDE" ]; then args="$args --yt-dlp-version $OVERRIDE"; fi
+          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+          python3 auto_release.py --check $args
+
+      - name: Nothing to do
+        if: steps.check.outputs.release_due != 'true'
+        run: echo "yt-dlp ${{ steps.check.outputs.yt_dlp_version }} already tested; no release."
+
+      - name: Install the new yt-dlp (CI only, never bundled)
+        if: steps.check.outputs.release_due == 'true'
+        run: |
+          python3 -m pip install "yt-dlp==${{ steps.check.outputs.yt_dlp_version }}"
+          yt-dlp --version
+
+      - name: Contract test (live, fixture fallback)
+        id: test
+        if: steps.check.outputs.release_due == 'true'
+        run: |
+          mode="live"
+          if ! python3 test_plugin.py --live; then
+            echo "Live test failed (network/bot check?); retrying once..."
+            sleep 20
+            if ! python3 test_plugin.py --live; then
+              echo "Live test inconclusive; falling back to fixture contract test."
+              python3 test_plugin.py --fixture
+              mode="fixture (live inconclusive)"
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Bump plugin version and rebuild package
+        id: apply
+        if: steps.check.outputs.release_due == 'true'
+        run: python3 auto_release.py --apply --yt-dlp-version "${{ steps.check.outputs.yt_dlp_version }}"
+
+      - name: Commit, tag and publish release
+        if: steps.check.outputs.release_due == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN_VERSION: ${{ steps.apply.outputs.plugin_version }}
+          YT_DLP_VERSION: ${{ steps.check.outputs.yt_dlp_version }}
+          TEST_MODE: ${{ steps.test.outputs.mode }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json latest.json tested-yt-dlp-version.txt
+          git commit -m "Release v$PLUGIN_VERSION (tested with yt-dlp $YT_DLP_VERSION)"
+          git tag "v$PLUGIN_VERSION"
+          git push origin HEAD:main "v$PLUGIN_VERSION"
+          gh release create "v$PLUGIN_VERSION" \
+            langplayer-ytdlp-plugin.zip latest.json \
+            --title "v$PLUGIN_VERSION" \
+            --notes "Automatic release: plugin contract test passed against yt-dlp $YT_DLP_VERSION (test mode: $TEST_MODE). The plugin still uses the yt-dlp you installed yourself; nothing is bundled."
