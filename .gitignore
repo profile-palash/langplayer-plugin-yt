@@ -1,0 +1,4 @@
+# Built by make_release.py and uploaded to the GitHub release;
+# latest.json (with its SHA-256) is committed, the zip is not.
+langplayer-ytdlp-plugin.zip
+__pycache__/
