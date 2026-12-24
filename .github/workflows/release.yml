@@ -1,0 +1,24 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Build plugin zip and latest.json
+        run: python3 make_release.py --version "${GITHUB_REF_NAME#v}"
+      - name: Verify checksum
+        run: |
+          expected="$(python3 -c 'import json; print(json.load(open("latest.json"))["sha256"])')"
+          actual="$(sha256sum langplayer-ytdlp-plugin.zip | cut -d' ' -f1)"
+          test "$expected" = "$actual"
+      - name: Publish GitHub release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then gh release upload "$GITHUB_REF_NAME" langplayer-ytdlp-plugin.zip latest.json --clobber; else gh release create "$GITHUB_REF_NAME" langplayer-ytdlp-plugin.zip latest.json --title "$GITHUB_REF_NAME" --generate-notes; fi
