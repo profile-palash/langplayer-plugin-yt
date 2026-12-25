@@ -7,7 +7,11 @@ Protocol (apiVersion 1):
   stdout: {"title": str, "durationSeconds": int,
            "qualities": [{"label": "720p", "height": 720}, ...],
            "streams": [{"kind": "video"|"audio", "url": str,
-                        "height": int, "headers": {str: str}}, ...],
+                        "height": int, "headers": {str: str},
+                        "language": str, "label": str,
+                        "original": bool}, ...],
+           Every audio language is returned, original first, so the player
+           can offer all of them and defaults to the original track.
            "subtitles": [{"language": str, "label": str, "url": str,
                           "format": str, "auto": bool}, ...]}
        or {"error": "message", "message": "<user-facing text>"}
@@ -22,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
 TIMEOUT_SECONDS = 60
@@ -167,19 +172,73 @@ def _stream(kind, fmt, height):
     }
 
 
-def choose_streams(formats, quality_height):
-    """Return (qualities, streams) for the requested height cap."""
-    videos = [
-        f
-        for f in formats
-        if _playable(f) and _codec(f.get("vcodec")) != "none" and f.get("height")
-    ]
+def _is_original(fmt, original_language):
+    note = (fmt.get("format_note") or "").lower()
+    if "original" in note:
+        return True
+    # Some videos mark only the default track, in the video's own language.
+    return bool(
+        original_language
+        and (fmt.get("language") or "").lower() == original_language.lower()
+        and "default" in note
+    )
+
+
+def _audio_label(fmt, original):
+    note = (fmt.get("format_note") or "").strip()
+    # Notes look like "Bangla, medium" / "English original (default), medium"
+    # / "bn - dubbed". Keep the language part, drop the quality word.
+    label = note.split(",")[0].strip()
+    label = label.replace(" (default)", "").strip()
+    if label.lower().endswith(" - dubbed"):
+        label = label[: -len(" - dubbed")].strip() + " (dubbed)"
+    if not label:
+        label = fmt.get("language") or "Audio"
+    if original and "original" not in label.lower():
+        label += " (original)"
+    return label
+
+
+def collect_audios(formats, original_language):
+    """One best stream per audio language, original first.
+
+    Picking purely by codec/bitrate chose a dubbed track whenever its
+    bitrate was a hair higher than the original's, so language identity
+    must group first and quality only break ties inside a language.
+    """
     audios = [
         f
         for f in formats
         if _playable(f)
         and _codec(f.get("vcodec")) == "none"
         and _codec(f.get("acodec")) != "none"
+    ]
+    best = {}
+    for fmt in audios:
+        original = _is_original(fmt, original_language)
+        key = ((fmt.get("language") or "").lower(), original)
+        if key not in best or _audio_score(fmt) > _audio_score(best[key][0]):
+            best[key] = (fmt, original)
+    chosen = list(best.values())
+    # Original first (older players take the first audio stream), then
+    # the rest by label so the player's menu is stable and scannable.
+    chosen.sort(key=lambda item: (not item[1], _audio_label(item[0], item[1]).lower()))
+    streams = []
+    for fmt, original in chosen:
+        stream = _stream("audio", fmt, 0)
+        stream["language"] = fmt.get("language") or ""
+        stream["label"] = _audio_label(fmt, original)
+        stream["original"] = original
+        streams.append(stream)
+    return streams
+
+
+def choose_streams(formats, quality_height, original_language=""):
+    """Return (qualities, streams) for the requested height cap."""
+    videos = [
+        f
+        for f in formats
+        if _playable(f) and _codec(f.get("vcodec")) != "none" and f.get("height")
     ]
     if not videos:
         return [], []
@@ -202,9 +261,8 @@ def choose_streams(formats, quality_height):
     video = max(candidates, key=_video_score)
     streams = [_stream("video", video, chosen_height)]
 
-    if _codec(video.get("acodec")) == "none" and audios:
-        audio = max(audios, key=_audio_score)
-        streams.append(_stream("audio", audio, 0))
+    if _codec(video.get("acodec")) == "none":
+        streams.extend(collect_audios(formats, original_language))
 
     return qualities, streams
 
@@ -246,18 +304,39 @@ def resolve(url, quality_height):
     if not ytdlp:
         return fail(MISSING_MESSAGE)
 
-    try:
-        proc = subprocess.run(
-            [ytdlp, "-J", "--no-playlist", url],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=TIMEOUT_SECONDS,
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                [ytdlp, "-J", "--no-playlist", "--no-warnings",
+                 "--socket-timeout", "15", "--extractor-retries", "2", url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
+        except OSError:
+            return fail(MISSING_MESSAGE)
+        if proc is not None and proc.returncode == 0:
+            break
+        # One retry for failures that are usually temporary (a refused or
+        # rate-limited request, a dropped connection). A fresh run also
+        # gets fresh stream URLs, which are short-lived and IP-bound.
+        detail = "" if proc is None else (proc.stderr or "").lower()
+        transient = proc is None or any(
+            marker in detail
+            for marker in ("403", "429", "500", "502", "503", "timed out",
+                           "timeout", "connection", "network", "temporary",
+                           "unable to download", "http error")
         )
-    except subprocess.TimeoutExpired:
+        if attempt == 0 and transient:
+            time.sleep(1.5)
+            continue
+        break
+    if proc is None:
         return fail("Opening this link took too long. Please try again.")
-    except OSError:
-        return fail(MISSING_MESSAGE)
 
     if proc.returncode != 0:
         detail = ""
@@ -283,7 +362,7 @@ def resolve(url, quality_height):
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0] or {}
 
-    qualities, streams = choose_streams(info.get("formats") or [], quality_height)
+    qualities, streams = choose_streams(info.get("formats") or [], quality_height, info.get("language") or "")
     if not streams:
         return fail("No playable video was found for this link.")
 
