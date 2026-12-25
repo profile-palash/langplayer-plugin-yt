@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
 TIMEOUT_SECONDS = 60
@@ -246,18 +247,39 @@ def resolve(url, quality_height):
     if not ytdlp:
         return fail(MISSING_MESSAGE)
 
-    try:
-        proc = subprocess.run(
-            [ytdlp, "-J", "--no-playlist", url],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=TIMEOUT_SECONDS,
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                [ytdlp, "-J", "--no-playlist", "--no-warnings",
+                 "--socket-timeout", "15", "--extractor-retries", "2", url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
+        except OSError:
+            return fail(MISSING_MESSAGE)
+        if proc is not None and proc.returncode == 0:
+            break
+        # One retry for failures that are usually temporary (a refused or
+        # rate-limited request, a dropped connection). A fresh run also
+        # gets fresh stream URLs, which are short-lived and IP-bound.
+        detail = "" if proc is None else (proc.stderr or "").lower()
+        transient = proc is None or any(
+            marker in detail
+            for marker in ("403", "429", "500", "502", "503", "timed out",
+                           "timeout", "connection", "network", "temporary",
+                           "unable to download", "http error")
         )
-    except subprocess.TimeoutExpired:
+        if attempt == 0 and transient:
+            time.sleep(1.5)
+            continue
+        break
+    if proc is None:
         return fail("Opening this link took too long. Please try again.")
-    except OSError:
-        return fail(MISSING_MESSAGE)
 
     if proc.returncode != 0:
         detail = ""
