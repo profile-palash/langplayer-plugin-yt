@@ -5,89 +5,108 @@ watch with subtitles, look up words, and learn from the video like any
 other file in the app.
 
 This plugin handles `youtube.com`, `youtu.be`, and
-`youtube-nocookie.com` links. It does not contain any video-downloading
-code of its own: it asks **yt-dlp**, a tool you install on your own
-computer, for the video's stream and subtitle links, and hands those to
-LangPlayer to play.
+`youtube-nocookie.com` links. On first use it downloads the appropriate
+yt-dlp build from the official yt-dlp GitHub release. When no supported
+JavaScript runtime is available, it also downloads Deno for YouTube
+signature challenges. Downloads run in parallel, are SHA-256 verified
+before execution, and are not bundled in the LangPlayer desktop app.
 
-## Before you install: get yt-dlp
+The first setup downloads about 25–40 MB for yt-dlp and, when needed,
+about 42 MB more for Deno. Setup is cached between uses. If managed yt-dlp
+setup fails, the plugin falls back to an installed yt-dlp copy.
 
-The plugin only works if yt-dlp is already installed on your computer.
-It will never download or install anything for you.
+## Managed tools
 
-1. Install yt-dlp by following the
-   [official installation instructions](https://github.com/yt-dlp/yt-dlp#installation)
-   for Windows, macOS, or Linux.
-2. Make sure it runs from a terminal: `yt-dlp --version` should print a
-   version number. If yt-dlp is installed somewhere unusual, set the
-   `LANGPLAYER_YTDLP_PATH` environment variable to its full path before
-   starting LangPlayer.
+During a resolve, the plugin checks for verified updates inline about
+once a week, with a short time budget and no background process. Failed
+checks are retried the next day; incomplete downloads can resume on retry,
+and the current executable is kept if an update cannot finish. Downloads
+come only from the official
+`github.com/yt-dlp/yt-dlp` and `github.com/denoland/deno` HTTPS releases,
+and updates are checked against both GitHub release metadata and the
+official release checksum files.
 
-If yt-dlp is missing, LangPlayer will simply tell you to install it when
-you open a YouTube link.
+Tools are stored in the user's app data at `plugin-data/<plugin id>`,
+next to (not inside) the replaceable plugin folder. Set
+`LANGPLAYER_YT_PLUGIN_DATA` to choose another data directory. Removing
+that directory removes the managed tools; the plugin downloads them again
+the next time it is used.
 
-Recent yt-dlp versions also need a JavaScript runtime for some YouTube
-signature challenges. The plugin automatically uses an installed `deno`,
-`node`, `quickjs`, or `bun` runtime; it never installs one. To select a
-runtime installed outside the usual locations, set
-`LANGPLAYER_JS_RUNTIME_PATH` to `name:/full/path/to/runtime` before starting
-LangPlayer, for example `node:/usr/local/bin/node`.
+An installed `deno`, `node`, `quickjs`, or `bun` is preferred to managed
+Deno. `LANGPLAYER_YTDLP_PATH` selects a specific yt-dlp copy and takes
+precedence over managed setup. To select a JavaScript runtime explicitly,
+set `LANGPLAYER_JS_RUNTIME_PATH` to `name:/full/path/to/runtime`, for
+example `node:/usr/local/bin/node`.
 
 ## Troubleshooting playback
 
-- **Playback is slow to start:** update yt-dlp first. The plugin skips DASH
-  metadata and auto-translated subtitles, and starts with a 720p auto-quality
-  cap; higher qualities remain available in the quality menu.
-- **Playback fails, stalls, or reports missing formats:** update yt-dlp and
-  make sure a supported JavaScript runtime is installed. The plugin tries
-  alternate YouTube player clients when a client has no playable streams.
-- **403 errors or unavailable formats:** YouTube may require a PO token for
-  that client or video. Update yt-dlp and any PO-token provider plugin you
-  have configured; the plugin does not provide or download tokens.
-- **Rate limits or bot checks:** wait and retry, and make sure yt-dlp is
-  current. The plugin does not access browser cookies or sign in.
+- **Playback is slow to start:** the plugin skips DASH metadata and
+  auto-translated subtitles, and starts with a 720p auto-quality cap;
+  higher qualities remain available in the quality menu.
+- **Playback fails, stalls, or reports missing formats:** retry later.
+  The plugin tries alternate YouTube player clients when one has no
+  playable streams.
+- **403 errors or unavailable formats:** YouTube may require a PO token
+  for that client or video. The plugin does not provide or download tokens.
+- **Rate limits or bot checks:** wait and retry. The plugin does not
+  access browser cookies or sign in.
 
 ## Install the plugin
 
 Download `langplayer-ytdlp-plugin.zip` from the
 [latest release](https://github.com/profile-palash/langplayer-plugin-yt/releases/latest)
-and install it from LangPlayer's plugin settings. The zip contains just
-three files: `plugin.json` (the manifest), `main.py` (all of the code),
-and this README.
+and install it from LangPlayer's plugin settings. The zip contains the
+manifest, plugin code, tool version/checksum pins, and this README;
+platform executables are downloaded only when needed.
 
-## Updates
+The desktop currently extracts plugin packages but does not execute an
+install hook. To prepare tools immediately after installing or updating
+this source plugin, the desktop should run its `main.py` entry with
+`{"action":"setup"}` on stdin after a successful package install/update,
+using a setup timeout of up to five minutes and an indeterminate progress
+status such as **“Setting up YouTube…”**. Setup failure should be
+non-fatal; first playback retries setup and reports a plain connection
+error if it cannot complete. This requires a desktop-side change and is
+not implemented in this plugin repository.
+
+## Plugin updates
 
 LangPlayer checks
 [`latest.json`](https://raw.githubusercontent.com/profile-palash/langplayer-plugin-yt/main/latest.json)
-in this repository for a newer version. That file lists the version, the
-release download link, and the SHA-256 checksum of the zip, so the
-download can be verified before it is installed. You can also update
-manually at any time by downloading the newest release zip and
-installing it the same way as above.
+in this repository for a newer plugin version. That file lists the
+version, release download link, and SHA-256 checksum of the zip. You can
+also update manually by downloading the newest release zip and installing
+it the same way as above.
 
 ## Security
 
-- **Nothing is bundled or downloaded.** The plugin never ships, fetches,
-  or installs yt-dlp or any other program. It only runs the copy of
-  yt-dlp you installed yourself, found on your `PATH`, in a common
-  install location, or at `LANGPLAYER_YTDLP_PATH`.
-- **Small, readable code.** Everything the plugin does is in one short
-  Python file, [`main.py`](main.py). Read it before installing if you
-  like — there are no other files and no dependencies beyond Python's
-  standard library.
-- **Only YouTube links.** The manifest (`plugin.json`) limits the plugin
-  to `youtube.com`, `youtu.be`, and `youtube-nocookie.com` hosts, and it
-  declares just two permissions: `network` (yt-dlp talks to YouTube, and
-  LangPlayer streams the video and subtitles) and `run-external-tool`
-  (running your yt-dlp).
-- **No account, no cookies.** The plugin passes the link you opened to
-  yt-dlp and returns the title, stream links, and subtitle links. It
-  does not sign in to YouTube, read browser cookies, or send your data
-  anywhere else.
-- **Verified updates.** Release zips are checksummed in `latest.json`
-  (SHA-256), and the release build is reproducible: rebuilding the same
-  source produces byte-identical zip files, so the checksum in this
-  repository matches the file on the release page.
+- **Official sources and verification.** The plugin fetches only yt-dlp
+  and Deno release assets from their official GitHub repositories over
+  HTTPS. It verifies pinned SHA-256 hashes before making downloaded files
+  executable; updates must match both the GitHub API digest and release
+  checksum file. Deno archives are checksum-verified before extracting
+  only the expected runtime member. No other remote code is fetched.
+- **Signature-checked pins.** Release automation verifies yt-dlp's
+  `SHA2-256SUMS.sig` with the official repository `public.key` before
+  refreshing asset pins. The plugin's Python standard library does not
+  perform GPG verification; in-plugin updates rely on HTTPS, GitHub's
+  release API digest, and a cross-check against the upstream checksum
+  file.
+- **Separate per-user storage.** Managed tools live outside the plugin
+  folder in app data, so plugin replacement does not erase them and the
+  binaries are not packaged with LangPlayer.
+- **Platform notices.** Downloaded macOS files are not given a quarantine
+  flag by this plugin (expected behavior, not independently verified).
+  Windows executables are unsigned and may display a SmartScreen warning.
+- **Small, readable code.** Plugin logic is in [`main.py`](main.py), with
+  version and checksum pins in [`tools.json`](tools.json); there are no
+  Python dependencies beyond the standard library.
+- **No account, no cookies.** The plugin passes the link to the resolver
+  and returns title, stream links, and subtitle links. It does not sign in
+  to YouTube, read browser cookies, or send data elsewhere.
+- **Verified plugin updates.** Release zips are checksummed in
+  `latest.json`, and the deterministic release build ensures the
+  repository checksum matches the uploaded file.
 
 ## Author
 
@@ -96,18 +115,16 @@ Made by Palash, the author of LangPlayer.
 ## For maintainers: making a release
 
 1. Bump `version` in `plugin.json`.
-2. Run `python3 make_release.py`. This builds
-   `langplayer-ytdlp-plugin.zip` and rewrites `latest.json` with the new
-   version, download URL, and SHA-256.
+2. Run `python3 make_release.py`. This builds the plugin zip and rewrites
+   `latest.json`.
 3. Commit `plugin.json` and `latest.json` (the zip itself is not
-   committed), then tag and push: `git tag v<version> && git push origin main v<version>`.
-4. The release workflow rebuilds the zip from the tagged source and
-   uploads it (plus `latest.json`) to the GitHub release. Because the
-   build is deterministic, the uploaded zip's SHA-256 matches the
-   `latest.json` committed on `main`, which is what LangPlayer checks
-   for updates.
+   committed), then tag and push. The release workflow rebuilds and
+   uploads the zip; its SHA-256 matches `latest.json`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The plugin is separate from the LangPlayer
-app, so community forks and improvements are welcome under the same terms.
+The plugin is MIT licensed; see [LICENSE](LICENSE). yt-dlp is Unlicense
+licensed, and its executable release also contains ISC-licensed code and
+PyInstaller-bundled components covered by notices in yt-dlp's
+`THIRD_PARTY_LICENSES.txt`. Deno is MIT licensed. The plugin is separate
+from the LangPlayer app.

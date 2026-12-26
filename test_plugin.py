@@ -20,6 +20,10 @@ Exit code 0 means the contract held; anything else prints why and exits 1.
 """
 
 import argparse
+import contextlib
+import importlib.util
+import io
+import inspect
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -29,11 +33,23 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(ROOT, "main.py")
 DEFAULT_TEST_URL = "https://www.youtube.com/watch?v=hUYP14z7zOQ"
-MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
+MISSING_MESSAGE = (
+    "Could not set up YouTube playback. Check your internet connection and try again."
+)
+spec = importlib.util.spec_from_file_location("plugin_main", PLUGIN)
+plugin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(plugin)
+release_spec = importlib.util.spec_from_file_location(
+    "auto_release", os.path.join(ROOT, "auto_release.py")
+)
+auto_release = importlib.util.module_from_spec(release_spec)
+release_spec.loader.exec_module(auto_release)
 
 # A trimmed-down yt-dlp -J answer: three video heights, three audio
 # languages, and subtitles.
@@ -312,8 +328,8 @@ def test_fixture():
         for argument in ("--no-playlist", "youtube:skip=dash,translated_subs"):
             if argument not in commands[1]:
                 raise AssertionError("fallback omitted %r: %r" % (argument, commands[1]))
-        if "hint" not in fallback or "Update yt-dlp" not in fallback["hint"]:
-            raise AssertionError("missing user-facing SABR hint: %r" % fallback)
+        if "hint" not in fallback or "update yt-dlp" in fallback["hint"].lower():
+            raise AssertionError("unexpected user-facing SABR hint: %r" % fallback)
 
         # Older yt-dlp versions reject --js-runtimes; retry that attempt once
         # without the optional flag.
@@ -341,8 +357,9 @@ def test_fixture():
         token_error = run_plugin(DEFAULT_TEST_URL, extra_env=token_env)
         if (
             "error" not in token_error
-            or "PO-token provider plugin" not in token_error.get("message", "")
+            or "verification token" not in token_error.get("message", "")
             or "ERROR:" in token_error.get("message", "")
+            or "yt-dlp" in token_error.get("message", "").lower()
         ):
             raise AssertionError("PO-token diagnostic was not plain and actionable: %r" % token_error)
 
@@ -452,17 +469,541 @@ def test_fixture():
     if missing.get("message") != MISSING_MESSAGE:
         raise AssertionError("unexpected missing-tool answer: %r" % missing)
     print("fixture: missing yt-dlp message OK")
+    test_managed_tools()
     print("FIXTURE TEST PASSED")
 
 
-def test_live(url):
+def test_managed_tools():
+    pins = plugin._read_pins()
+    for tool in pins.values():
+        for asset, digest in tool["assets"].items():
+            if len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise AssertionError("invalid pinned SHA-256 for %s" % asset)
+    cases = [
+        (("Windows", "AMD64", "", ""), ("yt-dlp.exe", "deno-x86_64-pc-windows-msvc.zip")),
+        (("Windows", "ARM64", "", ""), ("yt-dlp_arm64.exe", "deno-aarch64-pc-windows-msvc.zip")),
+        (("Windows", "x86", "", ""), ("yt-dlp_x86.exe", None)),
+        (("Darwin", "x86_64", "", ""), ("yt-dlp_macos", "deno-x86_64-apple-darwin.zip")),
+        (("Darwin", "arm64", "", ""), ("yt-dlp_macos", "deno-aarch64-apple-darwin.zip")),
+        (("Linux", "x86_64", "glibc", ""), ("yt-dlp_linux", "deno-x86_64-unknown-linux-gnu.zip")),
+        (("Linux", "aarch64", "glibc", ""), ("yt-dlp_linux_aarch64", "deno-aarch64-unknown-linux-gnu.zip")),
+        (("Linux", "armv7l", "glibc", ""), ("yt-dlp_linux_armv7l", None)),
+        (("Linux", "x86_64", "musl", ""), ("yt-dlp_musllinux", None)),
+        (("Linux", "aarch64", "musl", ""), ("yt-dlp_musllinux_aarch64", None)),
+        (("Plan9", "x86_64", "", ""), (None, None)),
+    ]
+    for args, expected in cases:
+        actual = plugin.platform_assets(*args)
+        if actual != expected:
+            raise AssertionError(
+                "platform_assets%r = %r, expected %r" % (args, actual, expected)
+            )
+    if plugin._official_asset_name("yt-dlp_linux_armv7l") != "yt-dlp_linux_armv7l.zip":
+        raise AssertionError("armv7l executable archive mapping is incorrect")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def fake_download(_url, destination, **_kwargs):
+            partial = destination + ".part"
+            with open(partial, "wb") as fh:
+                fh.write(b"not the pinned tool")
+            return partial
+
+        pins = {
+            "yt-dlp": {
+                "repository": "yt-dlp/yt-dlp",
+                "tag": "release",
+                "version": "release",
+                "assets": {"yt-dlp_linux": "0" * 64},
+            }
+        }
+        with mock.patch.object(plugin, "_download", fake_download):
+            try:
+                plugin._pinned_install("yt-dlp", "yt-dlp_linux", tmp, pins)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("checksum mismatch did not fail")
+        if os.path.exists(os.path.join(tmp, "yt-dlp.part")):
+            raise AssertionError("checksum mismatch left an executable partial")
+
+        resume_path = os.path.join(tmp, "resumed")
+        with open(resume_path + ".part", "wb") as fh:
+            fh.write(b"prefix")
+
+        class RangeResponse:
+            status = 206
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                pass
+            def read(self, _size):
+                if hasattr(self, "read_once"):
+                    return b""
+                self.read_once = True
+                return b"-suffix"
+
+        requests = []
+        def fake_urlopen(request, timeout):
+            requests.append((request, timeout))
+            return RangeResponse()
+        with mock.patch.object(plugin.urllib.request, "urlopen", fake_urlopen):
+            plugin._download(
+                "https://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+                resume_path,
+            )
+        with open(resume_path + ".part", "rb") as fh:
+            if fh.read() != b"prefix-suffix":
+                raise AssertionError("partial download was not resumed")
+        if requests[0][0].get_header("Range") != "bytes=6-":
+            raise AssertionError("resume request omitted the HTTP Range header")
+        for untrusted in (
+            "http://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+            "https://github.com/example/repo/releases/download/test/asset",
+            "https://github.com/yt-dlp/yt-dlp/releases/download/test/../asset",
+        ):
+            try:
+                plugin._download(untrusted, resume_path)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("non-official tool URL was accepted: %s" % untrusted)
+
+        class InterruptedResponse(RangeResponse):
+            def read(self, _size):
+                raise TimeoutError("simulated network timeout")
+
+        with mock.patch.object(
+            plugin.urllib.request,
+            "urlopen",
+            lambda *_args, **_kwargs: InterruptedResponse(),
+        ):
+            try:
+                plugin._download(
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+                    resume_path,
+                )
+            except TimeoutError:
+                pass
+        if not os.path.exists(resume_path + ".part"):
+            raise AssertionError("interrupted update did not preserve its partial")
+
+        malicious = os.path.join(tmp, "malicious.zip")
+        with zipfile.ZipFile(malicious, "w") as archive:
+            archive.writestr("../deno", b"bad")
+        try:
+            plugin._extract_deno(malicious, os.path.join(tmp, "deno"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("traversal archive member was accepted")
+        valid_runtime = os.path.join(tmp, "valid-runtime.zip")
+        runtime_path = os.path.join(tmp, "runtime-deno")
+        with zipfile.ZipFile(valid_runtime, "w") as archive:
+            archive.writestr("deno", b"verified runtime")
+        plugin._extract_deno(valid_runtime, runtime_path)
+        with open(runtime_path, "rb") as fh:
+            if fh.read() != b"verified runtime" or not os.access(runtime_path, os.X_OK):
+                raise AssertionError("safe Deno archive member was not installed")
+
+        target = os.path.join(tmp, "managed-tool")
+        partial = target + ".part"
+        with open(target, "wb") as fh:
+            fh.write(b"old")
+        with open(partial, "wb") as fh:
+            fh.write(b"new")
+        real_replace = os.replace
+
+        def fail_new_replace(source, destination):
+            if source == partial and destination == target:
+                raise PermissionError("simulated executable lock")
+            return real_replace(source, destination)
+
+        with mock.patch.object(plugin.os, "replace", fail_new_replace):
+            try:
+                plugin._replace_binary(partial, target)
+            except PermissionError:
+                pass
+        with open(target, "rb") as fh:
+            if fh.read() != b"old":
+                raise AssertionError("failed atomic replacement lost old tool")
+
+        with plugin._tool_lock(tmp):
+            try:
+                with plugin._tool_lock(tmp):
+                    pass
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("lock contention was not detected")
+
+        data_dir = os.path.join(tmp, "state")
+        os.makedirs(data_dir)
+        state = {
+            "last_check": time.time(),
+            "versions": {"yt-dlp": "2026.12.12", "deno": "2.9.10"},
+        }
+        plugin._write_state(data_dir, state)
+        with mock.patch.object(plugin, "_api_release") as api:
+            plugin._check_updates(data_dir, "yt-dlp_linux", None)
+            if api.called:
+                raise AssertionError("weekly release check ran before it was due")
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.12", "assets": []},
+            {"tag_name": "v2.9.9", "assets": []},
+        ]
+        with mock.patch.object(plugin, "_api_release", side_effect=releases) as api:
+            with mock.patch.object(plugin, "_update_asset") as update:
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                if update.called:
+                    raise AssertionError("update attempted a same-version or downgrade")
+                if any(call.kwargs.get("timeout", 99) > 4 for call in api.call_args_list):
+                    raise AssertionError("inline release request timeout was not short")
+
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.13", "assets": []},
+            {"tag_name": "v2.9.11", "assets": []},
+        ]
+        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+            with mock.patch.object(plugin, "_update_asset") as update:
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                if update.call_count != 2:
+                    raise AssertionError("newer verified releases were not updated inline")
+        state = plugin._read_state(data_dir)
+        if state["versions"] != {"yt-dlp": "2026.12.13", "deno": "2.9.11"}:
+            raise AssertionError("successful inline updates did not record new versions")
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        state["versions"] = {"yt-dlp": "2026.12.12", "deno": "2.9.10"}
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.13", "assets": []},
+            {"tag_name": "v2.9.11", "assets": []},
+        ]
+        update_calls = []
+        def timeout_update(tool, asset, _target, _release, deadline):
+            update_calls.append((tool, asset, deadline))
+            raise TimeoutError("simulated time budget exhausted")
+        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+            with mock.patch.object(plugin, "_update_asset", side_effect=timeout_update):
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+        retry_state = plugin._read_state(data_dir)
+        if len(update_calls) != 2 or retry_state.get("retry_after", 0) <= time.time():
+            raise AssertionError("failed inline update was not throttled daily")
+        if retry_state["versions"] != state["versions"]:
+            raise AssertionError("failed update changed recorded tool versions")
+        with mock.patch.object(plugin, "_api_release") as api:
+            plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+            if api.called:
+                raise AssertionError("failed inline update was retried before one day")
+        release = {
+            "tag_name": "2026.12.13",
+            "assets": [{"name": "yt-dlp_linux", "digest": "sha256:" + "a" * 64}],
+        }
+        with mock.patch.object(plugin, "_release_checksum", return_value="b" * 64):
+            with mock.patch.object(plugin, "_download") as download:
+                try:
+                    plugin._update_asset(
+                        "yt-dlp",
+                        "yt-dlp_linux",
+                        os.path.join(data_dir, "yt-dlp"),
+                        release,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("API and release checksum mismatch was accepted")
+                if download.called:
+                    raise AssertionError("mismatched release was downloaded")
+        source = inspect.getsource(plugin)
+        if any(token in source for token in ("Popen", "start_new_session", "DETACHED_PROCESS", "--update-tools")):
+            raise AssertionError("plugin contains a background updater process")
+
+        setup_data = os.path.join(tmp, "setup-data")
+        installed = []
+
+        def fake_install(tool, asset, directory, _pins, *_args, **_kwargs):
+            name = "deno" if tool == "deno" else "yt-dlp"
+            path = os.path.join(directory, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+            installed.append((tool, asset))
+            return path
+
+        with mock.patch.dict(
+            os.environ, {"LANGPLAYER_YT_PLUGIN_DATA": setup_data}, clear=True
+        ):
+            with mock.patch.object(
+                plugin,
+                "detected_platform_assets",
+                return_value=("yt-dlp_linux", "deno-x86_64-unknown-linux-gnu.zip"),
+            ):
+                with mock.patch.object(plugin, "_pinned_install", side_effect=fake_install):
+                    with mock.patch.object(plugin, "_check_updates", return_value=True):
+                        first_setup = plugin._ensure_managed_tools(True, setup_budget=270)
+                        second_setup = plugin._ensure_managed_tools(True, setup_budget=270)
+        if len(installed) != 2 or first_setup != second_setup:
+            raise AssertionError("managed setup was not idempotent")
+
+        setup_output = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"LANGPLAYER_YT_PLUGIN_DATA": setup_data}, clear=True
+        ):
+            with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                with mock.patch.object(
+                    plugin,
+                    "_ensure_managed_tools",
+                    return_value=(first_setup[0], first_setup[1]),
+                ) as setup:
+                    with contextlib.redirect_stdout(setup_output):
+                        plugin.setup_tools()
+        setup_answer = json.loads(setup_output.getvalue())
+        if (
+            setup_answer.get("ok") is not True
+            or setup_answer.get("ytDlpVersion") != "2026.12.12"
+            or setup_answer.get("jsRuntimeVersion") != "2.9.10"
+            or setup.call_args.kwargs.get("setup_budget") != 270
+        ):
+            raise AssertionError("setup action did not return managed tool versions")
+
+        action_output = io.StringIO()
+        with mock.patch.object(plugin.sys, "stdin", io.StringIO('{"action":"setup"}')):
+            with mock.patch.object(
+                plugin,
+                "setup_tools",
+                side_effect=lambda: (plugin.emit({"ok": True}) or 0),
+            ) as setup_action:
+                with contextlib.redirect_stdout(action_output):
+                    plugin.main()
+        if (
+            setup_action.call_count != 1
+            or json.loads(action_output.getvalue()) != {"ok": True}
+        ):
+            raise AssertionError("stdin setup action was not dispatched")
+
+        error_output = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(None, None)):
+                    with mock.patch.object(plugin, "find_ytdlp", return_value=None):
+                        with contextlib.redirect_stdout(error_output):
+                            plugin.setup_tools()
+        if json.loads(error_output.getvalue()).get("message") != MISSING_MESSAGE:
+            raise AssertionError("setup failure did not return the plain setup message")
+
+        release_response = b"official checksum contents"
+        class BytesResponse:
+            def __init__(self, payload):
+                self.payload = payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                pass
+            def read(self):
+                return self.payload
+
+        urls = []
+        def fake_release_open(request, timeout):
+            urls.append(request.full_url)
+            if request.full_url.endswith("public.key"):
+                return BytesResponse(b"official signing key")
+            if request.full_url.endswith(".sig"):
+                return BytesResponse(b"signature")
+            return BytesResponse(release_response)
+
+        with mock.patch.object(auto_release.shutil, "which", return_value="/usr/bin/gpg"):
+            with mock.patch.object(auto_release.urllib.request, "urlopen", side_effect=fake_release_open):
+                with mock.patch.object(auto_release.subprocess, "run") as gpg:
+                    verified = auto_release.verify_ytdlp_checksums("2026.12.12")
+        if (
+            verified != release_response.decode()
+            or not urls[0].endswith("/SHA2-256SUMS")
+            or not urls[1].endswith("/SHA2-256SUMS.sig")
+            or not urls[2].endswith("/public.key")
+            or len(gpg.call_args_list) != 2
+            or gpg.call_args_list[1].args[0][-3] != "--verify"
+        ):
+            raise AssertionError("CI checksum signature verification was not performed")
+        with mock.patch.object(auto_release.shutil, "which", return_value="/usr/bin/gpg"):
+            with mock.patch.object(auto_release.urllib.request, "urlopen", side_effect=fake_release_open):
+                with mock.patch.object(
+                    auto_release.subprocess,
+                    "run",
+                    side_effect=[mock.Mock(), subprocess.CalledProcessError(1, "gpg")],
+                ):
+                    try:
+                        auto_release.verify_ytdlp_checksums("2026.12.12")
+                    except subprocess.CalledProcessError:
+                        pass
+                    else:
+                        raise AssertionError("invalid yt-dlp checksum signature was accepted")
+
+        fixture = os.path.join(tmp, "fixture-yt-dlp")
+        with open(fixture, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(fixture, os.stat(fixture).st_mode | stat.S_IEXEC)
+        managed_path = os.path.join(tmp, "managed-yt-dlp")
+        user_path = os.path.join(tmp, "user-yt-dlp")
+        for path in (managed_path, user_path):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+
+        calls = []
+
+        def fake_subprocess(command, **_kwargs):
+            calls.append(command)
+            return mock.Mock(
+                returncode=0, stdout=json.dumps(FIXTURE_INFO), stderr=""
+            )
+
+        with mock.patch.dict(os.environ, {"LANGPLAYER_YTDLP_PATH": fixture}):
+            if plugin.find_ytdlp() != fixture:
+                raise AssertionError("yt-dlp override was not authoritative")
+        with mock.patch.dict(
+            os.environ,
+            {"LANGPLAYER_YTDLP_PATH": fixture, "LANGPLAYER_JS_RUNTIME_PATH": ""},
+            clear=True,
+        ):
+            with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(None, user_path)) as setup:
+                with mock.patch.object(plugin, "find_ytdlp", return_value=fixture):
+                    with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                        with mock.patch.object(plugin.subprocess, "run", side_effect=fake_subprocess):
+                            with mock.patch.object(plugin, "_probe_streams", return_value=False):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    plugin.resolve(DEFAULT_TEST_URL, 0)
+            if (
+                calls[-1][0] != fixture
+                or setup.call_args.args != (True,)
+                or setup.call_args.kwargs.get("manage_ytdlp") is not False
+            ):
+                raise AssertionError("yt-dlp override prevented managed JavaScript runtime setup")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(managed_path, None)) as setup:
+                with mock.patch.object(plugin, "find_ytdlp", return_value=user_path):
+                    with mock.patch.object(plugin, "find_js_runtime", return_value=("node", fixture)):
+                        with mock.patch.object(plugin.subprocess, "run", side_effect=fake_subprocess):
+                            with mock.patch.object(plugin, "_probe_streams", return_value=False):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    plugin.resolve(DEFAULT_TEST_URL, 0)
+            if calls[-1][0] != managed_path or setup.call_args.args != (False,):
+                raise AssertionError("managed precedence or user-runtime precedence failed")
+
+            calls.clear()
+            with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(None, None)):
+                with mock.patch.object(plugin, "find_ytdlp", return_value=user_path):
+                    with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                        with mock.patch.object(plugin.subprocess, "run", side_effect=fake_subprocess):
+                            with mock.patch.object(plugin, "_probe_streams", return_value=False):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    plugin.resolve(DEFAULT_TEST_URL, 0)
+            if calls[-1][0] != user_path:
+                raise AssertionError("installed yt-dlp fallback was not used")
+
+        print("fixture: managed tool checks OK")
+
+
+def test_live(url, managed=False):
     started = time.perf_counter()
-    answer = run_plugin(url)
-    elapsed = time.perf_counter() - started
+    if managed:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "LANGPLAYER_YT_PLUGIN_DATA": os.path.join(tmp, "plugin-data"),
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "LOCALAPPDATA": os.path.join(tmp, "local-app-data"),
+                "PATH": os.path.join(tmp, "empty-path"),
+                "LANGPLAYER_PLUGIN_NO_PROBE": "1",
+                "LANGPLAYER_YTDLP_PATH": "",
+                "LANGPLAYER_JS_RUNTIME_PATH": "",
+            }
+            os.makedirs(env["PATH"])
+            os.makedirs(env["LOCALAPPDATA"])
+            data_dir = env["LANGPLAYER_YT_PLUGIN_DATA"]
+
+            def resolve_managed():
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    plugin.resolve(url, 0)
+                return json.loads(output.getvalue())
+
+            commands = []
+            real_run = subprocess.run
+
+            def capture_command(command, *args, **kwargs):
+                commands.append(command)
+                return real_run(command, *args, **kwargs)
+
+            first_started = time.perf_counter()
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                    with mock.patch.object(plugin.subprocess, "run", side_effect=capture_command):
+                        answer = resolve_managed()
+                        elapsed = time.perf_counter() - first_started
+            tools = [
+                os.path.join(data_dir, name)
+                for name in ("yt-dlp", "yt-dlp.exe")
+                if os.path.isfile(os.path.join(data_dir, name))
+            ]
+            if not tools:
+                raise AssertionError("managed yt-dlp was not installed")
+            tool = tools[0]
+            version = subprocess.check_output([tool, "--version"], text=True).strip()
+            if not commands or commands[0][0] != tool:
+                raise AssertionError("live resolve did not use the managed yt-dlp path")
+            _, deno_asset = plugin.detected_platform_assets()
+            deno_path = os.path.join(
+                data_dir,
+                "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno",
+            )
+            if deno_asset and not os.path.isfile(deno_path):
+                raise AssertionError("managed Deno was not installed without a user runtime")
+            if deno_asset:
+                if "--js-runtimes" not in commands[0] or ("deno:" + deno_path) not in commands[0]:
+                    raise AssertionError("live resolve did not use the managed Deno runtime")
+                deno_version = subprocess.check_output(
+                    [deno_path, "--version"], text=True
+                ).splitlines()[0]
+                print("live: managed_runtime_path=%s version=%s" % (deno_path, deno_version))
+            cached_mtimes = {
+                path: os.stat(path).st_mtime_ns
+                for path in (
+                    os.path.join(data_dir, "yt-dlp"),
+                    os.path.join(data_dir, "yt-dlp.exe"),
+                    os.path.join(data_dir, "deno"),
+                    os.path.join(data_dir, "deno.exe"),
+                )
+                if os.path.isfile(path)
+            }
+            second_started = time.perf_counter()
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                    with mock.patch.object(plugin.subprocess, "run", side_effect=capture_command):
+                        second = resolve_managed()
+                        second_elapsed = time.perf_counter() - second_started
+            if any(os.stat(path).st_mtime_ns != mtime for path, mtime in cached_mtimes.items()):
+                raise AssertionError("cached resolve re-downloaded a managed tool")
+            print("live: managed_path=%s version=%s" % (tool, version))
+            print("live: first_resolve_seconds=%.2f" % elapsed)
+            print("live: cached_resolve_seconds=%.2f" % second_elapsed)
+            check_contract(answer)
+            check_contract(second)
+    else:
+        answer = run_plugin(url)
+        elapsed = time.perf_counter() - started
     title, qualities, streams = check_contract(answer)
     print("live: title=%r" % title)
     print("live: qualities=%s" % [q["label"] for q in qualities])
     print("live: streams=%s" % [(s["kind"], s.get("height")) for s in streams])
+    audios = [s for s in streams if s["kind"] == "audio"]
+    if managed and (not audios or not audios[0].get("original")):
+        raise AssertionError("managed live video did not return original audio first")
+    print("live: audio_languages=%s" % [s.get("language") for s in audios])
     print("live: subtitles=%d" % len(answer["subtitles"]))
     print("live: resolve_seconds=%.2f (selected stream URLs range-probed)" % elapsed)
     print("LIVE TEST PASSED")
@@ -472,6 +1013,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", action="store_true", help="offline contract test")
     parser.add_argument("--live", action="store_true", help="test with real yt-dlp")
+    parser.add_argument("--managed", action="store_true", help="test managed download and cache")
     parser.add_argument("url", nargs="?", default=DEFAULT_TEST_URL)
     args = parser.parse_args()
     if args.fixture == args.live:
@@ -480,7 +1022,7 @@ def main():
         if args.fixture:
             test_fixture()
         else:
-            test_live(args.url)
+            test_live(args.url, args.managed)
     except (AssertionError, subprocess.TimeoutExpired) as exc:
         print("TEST FAILED: %s" % exc, file=sys.stderr)
         return 1
