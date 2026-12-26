@@ -12,7 +12,7 @@
       "yt-dlp_linux_aarch64": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a",
       "yt-dlp_linux_armv7l.zip": "ae920825cc2b69037fc362721f50d004a197aafd9a6ed06fe2ef6e7dc0920c72",
       "yt-dlp_musllinux": "ef3fa2279d4376927febe79aecae088d51b5ee45497c026f7cde650d3f0afbdc",
-      "yt-dlp_musllinux_aarch64": "d9378bb91b2c318c166a5779cddc18a2e388652d8153d651726153e2635cbc7e7"
+      "yt-dlp_musllinux_aarch64": "d9378bb91b2c318c166a5779cddc18a2e388652d8153d651726153e2635cbc7e"
     }
   },
   "deno": {

@@ -468,6 +468,13 @@ def test_fixture():
 
 
 def test_managed_tools():
+    pins = plugin._read_pins()
+    for tool in pins.values():
+        for asset, digest in tool["assets"].items():
+            if len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise AssertionError("invalid pinned SHA-256 for %s" % asset)
     cases = [
         (("Windows", "AMD64", "", ""), ("yt-dlp.exe", "deno-x86_64-pc-windows-msvc.zip")),
         (("Windows", "ARM64", "", ""), ("yt-dlp_arm64.exe", "deno-aarch64-pc-windows-msvc.zip")),
@@ -476,7 +483,7 @@ def test_managed_tools():
         (("Darwin", "arm64", "", ""), ("yt-dlp_macos", "deno-aarch64-apple-darwin.zip")),
         (("Linux", "x86_64", "glibc", ""), ("yt-dlp_linux", "deno-x86_64-unknown-linux-gnu.zip")),
         (("Linux", "aarch64", "glibc", ""), ("yt-dlp_linux_aarch64", "deno-aarch64-unknown-linux-gnu.zip")),
-        (("Linux", "armv7l", "glibc", ""), ("yt-dlp_linux_armv7l.zip", None)),
+        (("Linux", "armv7l", "glibc", ""), ("yt-dlp_linux_armv7l", None)),
         (("Linux", "x86_64", "musl", ""), ("yt-dlp_musllinux", None)),
         (("Linux", "aarch64", "musl", ""), ("yt-dlp_musllinux_aarch64", None)),
         (("Plan9", "x86_64", "", ""), (None, None)),
@@ -487,6 +494,8 @@ def test_managed_tools():
             raise AssertionError(
                 "platform_assets%r = %r, expected %r" % (args, actual, expected)
             )
+    if plugin._official_asset_name("yt-dlp_linux_armv7l") != "yt-dlp_linux_armv7l.zip":
+        raise AssertionError("armv7l executable archive mapping is incorrect")
 
     with tempfile.TemporaryDirectory() as tmp:
         def fake_download(_url, destination):
@@ -513,6 +522,34 @@ def test_managed_tools():
         if os.path.exists(os.path.join(tmp, "yt-dlp.part")):
             raise AssertionError("checksum mismatch left an executable partial")
 
+        resume_path = os.path.join(tmp, "resumed")
+        with open(resume_path + ".part", "wb") as fh:
+            fh.write(b"prefix")
+
+        class RangeResponse:
+            status = 206
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                pass
+            def read(self, _size):
+                if hasattr(self, "read_once"):
+                    return b""
+                self.read_once = True
+                return b"-suffix"
+
+        requests = []
+        def fake_urlopen(request, timeout):
+            requests.append((request, timeout))
+            return RangeResponse()
+        with mock.patch.object(plugin.urllib.request, "urlopen", fake_urlopen):
+            plugin._download("https://github.com/example/repo/releases/file", resume_path)
+        with open(resume_path + ".part", "rb") as fh:
+            if fh.read() != b"prefix-suffix":
+                raise AssertionError("partial download was not resumed")
+        if requests[0][0].get_header("Range") != "bytes=6-":
+            raise AssertionError("resume request omitted the HTTP Range header")
+
         malicious = os.path.join(tmp, "malicious.zip")
         with zipfile.ZipFile(malicious, "w") as archive:
             archive.writestr("../deno", b"bad")
@@ -522,6 +559,14 @@ def test_managed_tools():
             pass
         else:
             raise AssertionError("traversal archive member was accepted")
+        valid_runtime = os.path.join(tmp, "valid-runtime.zip")
+        runtime_path = os.path.join(tmp, "runtime-deno")
+        with zipfile.ZipFile(valid_runtime, "w") as archive:
+            archive.writestr("deno", b"verified runtime")
+        plugin._extract_deno(valid_runtime, runtime_path)
+        with open(runtime_path, "rb") as fh:
+            if fh.read() != b"verified runtime" or not os.access(runtime_path, os.X_OK):
+                raise AssertionError("safe Deno archive member was not installed")
 
         target = os.path.join(tmp, "managed-tool")
         partial = target + ".part"
@@ -570,8 +615,17 @@ def test_managed_tools():
         with mock.patch.object(plugin, "_api_release", side_effect=OSError("offline")):
             plugin._update_tools(data_dir, "asset", None)
         retry_state = plugin._read_state(data_dir)
-        if time.time() - retry_state["last_check"] >= plugin.RETRY:
+        if retry_state.get("retry_after", 0) <= time.time():
             raise AssertionError("failed update did not defer next check until tomorrow")
+        with mock.patch.object(plugin.subprocess, "Popen") as popen:
+            plugin._start_background_update(data_dir, "asset", None)
+            if popen.called:
+                raise AssertionError("failed update retried before its daily delay")
+            retry_state["retry_after"] = time.time() - 1
+            plugin._write_state(data_dir, retry_state)
+            plugin._start_background_update(data_dir, "asset", None)
+            if not popen.called:
+                raise AssertionError("failed update did not retry after its daily delay")
 
         fixture = os.path.join(tmp, "fixture-yt-dlp")
         with open(fixture, "w", encoding="utf-8") as fh:
@@ -595,6 +649,24 @@ def test_managed_tools():
         with mock.patch.dict(os.environ, {"LANGPLAYER_YTDLP_PATH": fixture}):
             if plugin.find_ytdlp() != fixture:
                 raise AssertionError("yt-dlp override was not authoritative")
+        with mock.patch.dict(
+            os.environ,
+            {"LANGPLAYER_YTDLP_PATH": fixture, "LANGPLAYER_JS_RUNTIME_PATH": ""},
+            clear=True,
+        ):
+            with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(None, user_path)) as setup:
+                with mock.patch.object(plugin, "find_ytdlp", return_value=fixture):
+                    with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                        with mock.patch.object(plugin.subprocess, "run", side_effect=fake_subprocess):
+                            with mock.patch.object(plugin, "_probe_streams", return_value=False):
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    plugin.resolve(DEFAULT_TEST_URL, 0)
+            if (
+                calls[-1][0] != fixture
+                or setup.call_args.args != (True,)
+                or setup.call_args.kwargs != {"manage_ytdlp": False}
+            ):
+                raise AssertionError("yt-dlp override prevented managed JavaScript runtime setup")
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(managed_path, None)) as setup:
                 with mock.patch.object(plugin, "find_ytdlp", return_value=user_path):
@@ -627,13 +699,36 @@ def test_live(url, managed=False):
             env = {
                 "LANGPLAYER_YT_PLUGIN_DATA": os.path.join(tmp, "plugin-data"),
                 "HOME": tmp,
+                "USERPROFILE": tmp,
+                "LOCALAPPDATA": os.path.join(tmp, "local-app-data"),
                 "PATH": os.path.join(tmp, "empty-path"),
                 "LANGPLAYER_PLUGIN_NO_PROBE": "1",
+                "LANGPLAYER_YTDLP_PATH": "",
+                "LANGPLAYER_JS_RUNTIME_PATH": "",
             }
             os.makedirs(env["PATH"])
-            answer = run_plugin(url, extra_env=env)
-            elapsed = time.perf_counter() - started
+            os.makedirs(env["LOCALAPPDATA"])
             data_dir = env["LANGPLAYER_YT_PLUGIN_DATA"]
+
+            def resolve_managed():
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    plugin.resolve(url, 0)
+                return json.loads(output.getvalue())
+
+            commands = []
+            real_run = subprocess.run
+
+            def capture_command(command, *args, **kwargs):
+                commands.append(command)
+                return real_run(command, *args, **kwargs)
+
+            first_started = time.perf_counter()
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                    with mock.patch.object(plugin.subprocess, "run", side_effect=capture_command):
+                        answer = resolve_managed()
+                        elapsed = time.perf_counter() - first_started
             tools = [
                 os.path.join(data_dir, name)
                 for name in ("yt-dlp", "yt-dlp.exe")
@@ -643,15 +738,45 @@ def test_live(url, managed=False):
                 raise AssertionError("managed yt-dlp was not installed")
             tool = tools[0]
             version = subprocess.check_output([tool, "--version"], text=True).strip()
-            cached_mtime = os.stat(tool).st_mtime_ns
+            if not commands or commands[0][0] != tool:
+                raise AssertionError("live resolve did not use the managed yt-dlp path")
+            _, deno_asset = plugin.detected_platform_assets()
+            deno_path = os.path.join(
+                data_dir,
+                "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno",
+            )
+            if deno_asset and not os.path.isfile(deno_path):
+                raise AssertionError("managed Deno was not installed without a user runtime")
+            if deno_asset:
+                if "--js-runtimes" not in commands[0] or ("deno:" + deno_path) not in commands[0]:
+                    raise AssertionError("live resolve did not use the managed Deno runtime")
+                deno_version = subprocess.check_output(
+                    [deno_path, "--version"], text=True
+                ).splitlines()[0]
+                print("live: managed_runtime_path=%s version=%s" % (deno_path, deno_version))
+            cached_mtimes = {
+                path: os.stat(path).st_mtime_ns
+                for path in (
+                    os.path.join(data_dir, "yt-dlp"),
+                    os.path.join(data_dir, "yt-dlp.exe"),
+                    os.path.join(data_dir, "deno"),
+                    os.path.join(data_dir, "deno.exe"),
+                )
+                if os.path.isfile(path)
+            }
             second_started = time.perf_counter()
-            second = run_plugin(url, extra_env=env)
-            second_elapsed = time.perf_counter() - second_started
-            if os.stat(tool).st_mtime_ns != cached_mtime:
-                raise AssertionError("cached resolve replaced managed yt-dlp")
-            check_contract(second)
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                    with mock.patch.object(plugin.subprocess, "run", side_effect=capture_command):
+                        second = resolve_managed()
+                        second_elapsed = time.perf_counter() - second_started
+            if any(os.stat(path).st_mtime_ns != mtime for path, mtime in cached_mtimes.items()):
+                raise AssertionError("cached resolve re-downloaded a managed tool")
             print("live: managed_path=%s version=%s" % (tool, version))
+            print("live: first_resolve_seconds=%.2f" % elapsed)
             print("live: cached_resolve_seconds=%.2f" % second_elapsed)
+            check_contract(answer)
+            check_contract(second)
     else:
         answer = run_plugin(url)
         elapsed = time.perf_counter() - started
@@ -660,6 +785,8 @@ def test_live(url, managed=False):
     print("live: qualities=%s" % [q["label"] for q in qualities])
     print("live: streams=%s" % [(s["kind"], s.get("height")) for s in streams])
     audios = [s for s in streams if s["kind"] == "audio"]
+    if managed and (not audios or not audios[0].get("original")):
+        raise AssertionError("managed live video did not return original audio first")
     print("live: audio_languages=%s" % [s.get("language") for s in audios])
     print("live: subtitles=%d" % len(answer["subtitles"]))
     print("live: resolve_seconds=%.2f (selected stream URLs range-probed)" % elapsed)

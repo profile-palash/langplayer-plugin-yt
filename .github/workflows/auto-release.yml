@@ -42,7 +42,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check for a new stable yt-dlp
+      - name: Check for new stable tools
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,15 +50,18 @@ jobs:
           DENO_OVERRIDE: ${{ inputs.deno_version }}
           FORCE: ${{ inputs.force }}
         run: |
-          args=""
-          if [ -n "$OVERRIDE" ]; then args="$args --yt-dlp-version $OVERRIDE"; fi
-          if [ -n "$DENO_OVERRIDE" ]; then args="$args --deno-version $DENO_OVERRIDE"; fi
-          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
-          python3 auto_release.py --check $args
+          args=()
+          if [ -n "$OVERRIDE" ]; then args+=(--yt-dlp-version "$OVERRIDE"); fi
+          if [ -n "$DENO_OVERRIDE" ]; then args+=(--deno-version "$DENO_OVERRIDE"); fi
+          if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          python3 auto_release.py --check "${args[@]}"
 
       - name: Nothing to do
         if: steps.check.outputs.release_due != 'true'
-        run: echo "Managed yt-dlp ${{ steps.check.outputs.yt_dlp_version }} and Deno ${{ steps.check.outputs.deno_version }} are current; no release."
+        env:
+          YT_DLP_VERSION: ${{ steps.check.outputs.yt_dlp_version }}
+          DENO_VERSION: ${{ steps.check.outputs.deno_version }}
+        run: echo "Managed yt-dlp $YT_DLP_VERSION and Deno $DENO_VERSION are current; no release."
 
       - name: Offline fixture contract test
         if: steps.check.outputs.release_due == 'true'
@@ -86,7 +89,10 @@ jobs:
       - name: Bump plugin version and rebuild package
         id: apply
         if: steps.check.outputs.release_due == 'true'
-        run: python3 auto_release.py --apply --yt-dlp-version "${{ steps.check.outputs.yt_dlp_version }}" --deno-version "${{ steps.check.outputs.deno_version }}"
+        env:
+          YT_DLP_VERSION: ${{ steps.check.outputs.yt_dlp_version }}
+          DENO_VERSION: ${{ steps.check.outputs.deno_version }}
+        run: python3 auto_release.py --apply --yt-dlp-version "$YT_DLP_VERSION" --deno-version "$DENO_VERSION"
 
       - name: Commit, tag and publish release
         if: steps.check.outputs.release_due == 'true'

@@ -109,8 +109,8 @@ def platform_assets(system=None, machine=None, libc=None, os_release=""):
         ytdlp = {
             "x86_64": "yt-dlp_linux",
             "arm64": "yt-dlp_linux_aarch64",
-            "armv7l": "yt-dlp_linux_armv7l.zip",
-            "armv7": "yt-dlp_linux_armv7l.zip",
+            "armv7l": "yt-dlp_linux_armv7l",
+            "armv7": "yt-dlp_linux_armv7l",
         }.get(machine)
         deno = {
             "x86_64": "deno-x86_64-unknown-linux-gnu.zip",
@@ -128,15 +128,19 @@ def detected_platform_assets():
             release = fh.read()
     except OSError:
         pass
-    if not libc:
-        for path in ("/lib", "/lib64", "/usr/lib"):
-            try:
-                if any(name.startswith("ld-musl-") for name in os.listdir(path)):
-                    libc = "musl"
-                    break
-            except OSError:
-                pass
+    for path in ("/lib", "/lib64", "/usr/lib"):
+        try:
+            if any(name.startswith("ld-musl-") for name in os.listdir(path)):
+                libc = "musl"
+                break
+        except OSError:
+            pass
     return platform_assets(platform.system(), platform.machine(), libc, release)
+
+
+def _official_asset_name(asset):
+    # Current yt-dlp releases publish the armv7l executable inside this zip.
+    return asset + ".zip" if asset == "yt-dlp_linux_armv7l" else asset
 
 
 def _read_pins():
@@ -158,7 +162,7 @@ def _read_state(data_dir):
 
 
 def _write_state(data_dir, state):
-    temporary = _state_path(data_dir) + ".tmp"
+    temporary = _state_path(data_dir) + ".tmp.%d" % os.getpid()
     with open(temporary, "w", encoding="utf-8") as fh:
         json.dump(state, fh, sort_keys=True)
     os.replace(temporary, _state_path(data_dir))
@@ -182,10 +186,17 @@ def _download(url, destination):
     if offset:
         headers["Range"] = "bytes=%d-" % offset
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=20) as response:
+    started = time.monotonic()
+    with urllib.request.urlopen(request, timeout=15) as response:
         append = offset > 0 and getattr(response, "status", None) == 206
         with open(partial, "ab" if append else "wb") as fh:
-            shutil.copyfileobj(response, fh, 1024 * 1024)
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                if time.monotonic() - started > 45:
+                    raise TimeoutError("tool download exceeded setup budget")
+                fh.write(chunk)
     return partial
 
 
@@ -249,43 +260,57 @@ def _replace_binary(partial, target):
 def _extract_deno(archive_path, destination, windows=False):
     expected = "deno.exe" if windows else "deno"
     partial = destination + ".part"
-    with zipfile.ZipFile(archive_path) as archive:
-        candidates = [
-            item
-            for item in archive.infolist()
-            if item.filename == expected
-            and not item.is_dir()
-            and not item.filename.startswith(("/", "\\"))
-            and ".." not in item.filename.replace("\\", "/").split("/")
-        ]
-        if len(candidates) != 1:
-            raise ValueError("runtime archive has no safe executable member")
-        with archive.open(candidates[0]) as source, open(partial, "wb") as target:
-            shutil.copyfileobj(source, target, 1024 * 1024)
-    if not windows:
-        os.chmod(partial, 0o755)
-    _replace_binary(partial, destination)
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            candidates = [
+                item
+                for item in archive.infolist()
+                if item.filename == expected
+                and not item.is_dir()
+                and not item.filename.startswith(("/", "\\"))
+                and ".." not in item.filename.replace("\\", "/").split("/")
+            ]
+            if len(candidates) != 1:
+                raise ValueError("runtime archive has no safe executable member")
+            with archive.open(candidates[0]) as source, open(partial, "wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        if not windows:
+            os.chmod(partial, 0o755)
+        _replace_binary(partial, destination)
+    except Exception:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
 
 
 def _extract_ytdlp(archive_path, asset, destination):
     expected = asset[:-4]
     partial = destination + ".part"
-    with zipfile.ZipFile(archive_path) as archive:
-        candidates = [
-            item
-            for item in archive.infolist()
-            if item.filename == expected
-            and not item.is_dir()
-            and not item.filename.startswith(("/", "\\"))
-            and ".." not in item.filename.replace("\\", "/").split("/")
-        ]
-        if len(candidates) != 1:
-            raise ValueError("yt-dlp archive has no safe executable member")
-        with archive.open(candidates[0]) as source, open(partial, "wb") as target:
-            shutil.copyfileobj(source, target, 1024 * 1024)
-    if os.name != "nt":
-        os.chmod(partial, 0o755)
-    _replace_binary(partial, destination)
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            candidates = [
+                item
+                for item in archive.infolist()
+                if item.filename == expected
+                and not item.is_dir()
+                and not item.filename.startswith(("/", "\\"))
+                and ".." not in item.filename.replace("\\", "/").split("/")
+            ]
+            if len(candidates) != 1:
+                raise ValueError("yt-dlp archive has no safe executable member")
+            with archive.open(candidates[0]) as source, open(partial, "wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        if os.name != "nt":
+            os.chmod(partial, 0o755)
+        _replace_binary(partial, destination)
+    except Exception:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
 
 
 def _pinned_install(tool, asset, data_dir, pins):
@@ -447,15 +472,19 @@ def _update_tools(data_dir, ytdlp_asset, deno_asset):
 
 
 def _start_background_update(data_dir, ytdlp_asset, deno_asset):
-    state = _read_state(data_dir)
-    now = time.time()
-    elapsed = now - float(state.get("last_check") or 0)
-    retry_after = float(state.get("retry_after") or 0)
-    if retry_after > now or (retry_after == 0 and elapsed < WEEK):
+    try:
+        with _tool_lock(data_dir):
+            state = _read_state(data_dir)
+            now = time.time()
+            elapsed = now - float(state.get("last_check") or 0)
+            retry_after = float(state.get("retry_after") or 0)
+            if retry_after > now or (retry_after == 0 and elapsed < WEEK):
+                return
+            state["last_check"] = now
+            state.pop("retry_after", None)
+            _write_state(data_dir, state)
+    except (OSError, RuntimeError):
         return
-    state["last_check"] = now
-    state.pop("retry_after", None)
-    _write_state(data_dir, state)
     command = [
         sys.executable,
         os.path.abspath(__file__),
@@ -477,7 +506,10 @@ def _start_background_update(data_dir, ytdlp_asset, deno_asset):
         subprocess.Popen(command, **options)
     except OSError:
         state["retry_after"] = now + RETRY
-        _write_state(data_dir, state)
+        try:
+            _write_state(data_dir, state)
+        except OSError:
+            pass
 
 
 def _cleanup_old_binaries(data_dir):
@@ -488,12 +520,40 @@ def _cleanup_old_binaries(data_dir):
             pass
 
 
-def _ensure_managed_tools(want_deno):
+def _ensure_managed_tools(want_deno, manage_ytdlp=True):
     ytdlp_asset, deno_asset = detected_platform_assets()
     if not ytdlp_asset:
         return None, None
+    ytdlp_asset = _official_asset_name(ytdlp_asset)
     data_dir = plugin_data_dir()
     pins = _read_pins()
+    if not manage_ytdlp:
+        if not want_deno or not deno_asset:
+            return None, None
+        deno_name = "deno.exe" if deno_asset.endswith("windows-msvc.zip") else "deno"
+        deno_path = os.path.join(data_dir, deno_name)
+        _cleanup_old_binaries(data_dir)
+        if _is_executable(deno_path):
+            _start_background_update(data_dir, None, deno_asset)
+            return None, deno_path
+        state = _read_state(data_dir)
+        if float(state.get("deno_retry_after") or 0) > time.time():
+            return None, None
+        try:
+            with _tool_lock(data_dir):
+                _pinned_install("deno", deno_asset, data_dir, pins)
+            state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
+            state.pop("deno_retry_after", None)
+            state["last_check"] = time.time()
+            _write_state(data_dir, state)
+            return None, deno_path
+        except Exception:
+            state["deno_retry_after"] = time.time() + RETRY
+            try:
+                _write_state(data_dir, state)
+            except OSError:
+                pass
+            return None, deno_path if _is_executable(deno_path) else None
     ytdlp_name = "yt-dlp.exe" if ytdlp_asset.endswith(".exe") else "yt-dlp"
     deno_name = "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno"
     ytdlp_path = os.path.join(data_dir, ytdlp_name)
@@ -1016,6 +1076,13 @@ def resolve(url, quality_height):
     if override_set:
         ytdlp = find_ytdlp()
         deno_path = None
+        if ytdlp and not js_override_set and not user_runtime:
+            try:
+                _, deno_path = _ensure_managed_tools(
+                    True, manage_ytdlp=False
+                )
+            except Exception:
+                deno_path = None
     else:
         try:
             ytdlp, deno_path = _ensure_managed_tools(

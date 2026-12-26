@@ -8,7 +8,7 @@ What it does, in order:
 3. If either is newer, refresh official per-asset checksums, bump the
    plugin patch version, and rebuild ``latest.json`` + the zip.
 
-The workflow then commits those three files, tags ``v<version>`` and
+The workflow then commits the refreshed pins and release metadata, tags ``v<version>`` and
 creates the GitHub release itself. (A tag pushed with the workflow's
 GITHUB_TOKEN does not trigger the tag-based release workflow, so the
 auto-release workflow must publish the release directly.)
@@ -28,6 +28,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -45,6 +46,18 @@ def parse_version(text):
         digits = "".join(ch for ch in piece if ch.isdigit())
         parts.append(int(digits) if digits else 0)
     return tuple(parts)
+
+
+def validate_version(text):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", text):
+        raise ValueError("invalid release version: %r" % text)
+    return text
+
+
+def validate_hash(value):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", value):
+        raise ValueError("invalid SHA-256 checksum")
+    return value.lower()
 
 
 def read_tested_version():
@@ -80,12 +93,12 @@ def fetch_asset_hash(url, deno=False):
     if deno:
         for line in text.splitlines():
             if line.strip().lower().startswith("hash"):
-                return line.split(":", 1)[1].strip().lower()
+                return validate_hash(line.split(":", 1)[1].strip())
         raise ValueError("Deno checksum file has no Hash field: %s" % url)
     for line in text.splitlines():
         fields = line.strip().split()
         if len(fields) >= 2 and fields[-1].lstrip("*") == url.rsplit("/", 1)[-1]:
-            return fields[0].lower()
+            return validate_hash(fields[0])
     raise ValueError("yt-dlp checksum file has no entry for %s" % url)
 
 
@@ -93,6 +106,8 @@ def update_pins(yt_dlp_version, deno_version):
     with open(TOOLS_FILE, encoding="utf-8") as fh:
         tools = json.load(fh)
     ytdlp = tools["yt-dlp"]
+    if parse_version(yt_dlp_version) < parse_version(ytdlp["version"]):
+        yt_dlp_version = ytdlp["version"]
     ytdlp_tag = yt_dlp_version
     ytdlp_sums_url = (
         "https://github.com/yt-dlp/yt-dlp/releases/download/%s/SHA2-256SUMS"
@@ -109,11 +124,13 @@ def update_pins(yt_dlp_version, deno_version):
     for asset in ytdlp["assets"]:
         if asset not in ytdlp_hashes:
             raise ValueError("yt-dlp checksum missing for %s" % asset)
-        ytdlp["assets"][asset] = ytdlp_hashes[asset]
+        ytdlp["assets"][asset] = validate_hash(ytdlp_hashes[asset])
     ytdlp["version"] = yt_dlp_version
     ytdlp["tag"] = ytdlp_tag
 
     deno = tools["deno"]
+    if parse_version(deno_version) < parse_version(deno["version"]):
+        deno_version = deno["version"]
     deno_tag = "v" + deno_version.lstrip("v")
     for asset in deno["assets"]:
         url = "https://github.com/denoland/deno/releases/download/%s/%s.sha256sum" % (
@@ -146,11 +163,13 @@ def check(latest, latest_deno, force):
     tested = read_tested_version()
     with open(TOOLS_FILE, encoding="utf-8") as fh:
         pins = json.load(fh)
+    pinned_ytdlp = pins["yt-dlp"]["version"]
     pinned_deno = pins["deno"]["version"]
     due = (
         force
         or not tested
         or parse_version(latest) > parse_version(tested)
+        or parse_version(latest) > parse_version(pinned_ytdlp)
         or parse_version(latest_deno) > parse_version(pinned_deno)
     )
     print("latest stable yt-dlp : %s" % latest)
@@ -159,6 +178,8 @@ def check(latest, latest_deno, force):
     print("pinned Deno          : %s" % pinned_deno)
     print("release due          : %s" % ("yes" if due else "no"))
     if due:
+        latest = max((latest, tested, pinned_ytdlp), key=parse_version)
+        latest_deno = max((latest_deno, pinned_deno), key=parse_version)
         update_pins(latest, latest_deno)
     write_outputs(
         {
@@ -173,6 +194,10 @@ def check(latest, latest_deno, force):
 
 def apply(latest, latest_deno):
     update_pins(latest, latest_deno)
+    with open(TOOLS_FILE, encoding="utf-8") as fh:
+        pins = json.load(fh)
+    latest = pins["yt-dlp"]["version"]
+    latest_deno = pins["deno"]["version"]
     with open(MANIFEST, encoding="utf-8") as fh:
         manifest = json.load(fh)
     old_version = manifest["version"]
@@ -220,6 +245,8 @@ def main():
     latest_deno = (
         args.deno_version or fetch_latest_stable("denoland/deno")
     ).strip().lstrip("v")
+    validate_version(latest)
+    validate_version(latest_deno)
     if args.check:
         return check(latest, latest_deno, args.force)
     return apply(latest, latest_deno)
