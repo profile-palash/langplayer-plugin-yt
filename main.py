@@ -26,10 +26,17 @@ import os
 import shutil
 import subprocess
 import sys
-import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
-TIMEOUT_SECONDS = 60
+JS_RUNTIME_NAMES = ("deno", "node", "quickjs", "bun")
+ATTEMPTS = (
+    (None, 30),
+    ("web_embedded,visionos,android_vr", 25),
+    ("android_vr,web_safari,mweb", 25),
+)
 
 
 def emit(payload):
@@ -88,6 +95,97 @@ def find_ytdlp():
         if _is_executable(candidate):
             return candidate
     return None
+
+
+def _runtime_name(path):
+    name = os.path.basename(path).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name == "qjs":
+        return "quickjs"
+    return name if name in JS_RUNTIME_NAMES else None
+
+
+def find_js_runtime():
+    """Return the first user's installed JavaScript runtime, if available."""
+    override = os.environ.get("LANGPLAYER_JS_RUNTIME_PATH", "").strip()
+    if override:
+        name, path = None, override
+        prefix, separator, remainder = override.partition(":")
+        if separator and prefix in JS_RUNTIME_NAMES:
+            name, path = prefix, remainder
+        name = name or _runtime_name(path)
+        return (name, path) if name and _is_executable(path) else None
+
+    home = os.path.expanduser("~")
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    common_locations = {
+        "deno": [
+            os.path.join(home, ".deno", "bin", "deno"),
+            os.path.join(home, ".deno", "bin", "deno.exe"),
+        ],
+        "node": [
+            os.path.join(home, ".local", "bin", "node"),
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+            r"C:\Program Files\nodejs\node.exe",
+        ],
+        "quickjs": [
+            os.path.join(home, ".local", "bin", "qjs"),
+            "/usr/local/bin/qjs",
+            "/opt/homebrew/bin/qjs",
+        ],
+        "bun": [
+            os.path.join(home, ".bun", "bin", "bun"),
+            os.path.join(home, ".bun", "bin", "bun.exe"),
+        ],
+    }
+    if local_app_data:
+        common_locations["deno"].append(
+            os.path.join(local_app_data, "Microsoft", "WinGet", "Links", "deno.exe")
+        )
+        common_locations["node"].append(
+            os.path.join(local_app_data, "Programs", "nodejs", "node.exe")
+        )
+        common_locations["bun"].append(
+            os.path.join(local_app_data, "Microsoft", "WinGet", "Links", "bun.exe")
+        )
+
+    for name in JS_RUNTIME_NAMES:
+        found = shutil.which(name)
+        if name == "quickjs":
+            found = found or shutil.which("qjs")
+        if not found:
+            found = next(
+                (path for path in common_locations[name] if _is_executable(path)),
+                None,
+            )
+        if found:
+            return name, found
+    return None
+
+
+def build_ytdlp_command(ytdlp, url, player_clients=None, js_runtime=None):
+    """Build one yt-dlp invocation; separate arguments keep URLs opaque."""
+    command = [
+        ytdlp,
+        "-J",
+        "--no-playlist",
+        "--socket-timeout",
+        "10",
+        "--extractor-retries",
+        "1",
+        "--extractor-args",
+        "youtube:skip=dash,translated_subs",
+    ]
+    if js_runtime:
+        command.extend(["--js-runtimes", "%s:%s" % js_runtime])
+    if player_clients:
+        command.extend(
+            ["--extractor-args", "youtube:player_client=" + player_clients]
+        )
+    command.append(url)
+    return command
 
 
 def _codec(value):
@@ -252,9 +350,9 @@ def choose_streams(formats, quality_height, original_language=""):
         # the smallest available rather than failing.
         chosen_height = max(at_or_below) if at_or_below else min(heights)
     else:
-        # Auto caps at 1080p: higher formats are often client-restricted and
-        # heavy; the user can still pick them in the quality menu.
-        at_or_below = [h for h in heights if h <= 1080]
+        # Auto caps at 720p for a quicker start; higher formats remain
+        # available in the quality menu.
+        at_or_below = [h for h in heights if h <= 720]
         chosen_height = max(at_or_below) if at_or_below else min(heights)
 
     candidates = [f for f in videos if int(f["height"]) == chosen_height]
@@ -299,82 +397,179 @@ def collect_subtitles(info):
     return subtitles
 
 
-def resolve(url, quality_height):
-    ytdlp = find_ytdlp()
-    if not ytdlp:
-        return fail(MISSING_MESSAGE)
-
-    proc = None
-    for attempt in range(2):
-        try:
-            proc = subprocess.run(
-                [ytdlp, "-J", "--no-playlist", "--no-warnings",
-                 "--socket-timeout", "15", "--extractor-retries", "2", url],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            proc = None
-        except OSError:
-            return fail(MISSING_MESSAGE)
-        if proc is not None and proc.returncode == 0:
-            break
-        # One retry for failures that are usually temporary (a refused or
-        # rate-limited request, a dropped connection). A fresh run also
-        # gets fresh stream URLs, which are short-lived and IP-bound.
-        detail = "" if proc is None else (proc.stderr or "").lower()
-        transient = proc is None or any(
-            marker in detail
-            for marker in ("403", "429", "500", "502", "503", "timed out",
-                           "timeout", "connection", "network", "temporary",
-                           "unable to download", "http error")
+def _diagnostic_hint(stderr):
+    detail = (stderr or "").lower()
+    if any(
+        marker in detail
+        for marker in (
+            "no supported javascript runtime",
+            "javascript runtime",
+            "n challenge",
+            "signature solving",
         )
-        if attempt == 0 and transient:
-            time.sleep(1.5)
-            continue
-        break
-    if proc is None:
-        return fail("Opening this link took too long. Please try again.")
+    ):
+        return (
+            "Update yt-dlp and install a supported JavaScript runtime "
+            "(deno, node, quickjs, or bun); see README."
+        )
+    if "po token" in detail or "po_token" in detail:
+        return (
+            "Update yt-dlp and check your PO-token provider plugin; see README."
+        )
+    if "sabr" in detail:
+        return "Update yt-dlp; this YouTube client returned no playable formats. See README."
+    if any(marker in detail for marker in ("sign in to confirm", "not a bot", "429")):
+        return "YouTube is blocking or rate-limiting this request; try again later. See README."
+    return ""
 
-    if proc.returncode != 0:
-        detail = ""
-        for line in reversed((proc.stderr or "").strip().splitlines()):
-            line = line.strip()
-            if line:
-                detail = line
-                break
-        if detail.startswith("ERROR:"):
-            detail = detail[len("ERROR:"):].strip()
-        message = "Could not open this link."
-        if detail:
-            message = "%s (%s)" % (message, detail[:300])
-        return fail(message)
 
+def _probe_url(stream):
+    request = urllib.request.Request(stream["url"])
+    for name, value in (stream.get("headers") or {}).items():
+        request.add_header(name, value)
+    request.add_header("Range", "bytes=0-0")
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            response.read(1)
+            return False
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code in (401, 403, 404)
+    except Exception:
+        return False
+
+
+def _probe_streams(streams):
+    """Return true only when a selected stream is known to be unavailable."""
+    if os.environ.get("LANGPLAYER_PLUGIN_NO_PROBE") == "1":
+        return False
+    video = next((stream for stream in streams if stream["kind"] == "video"), None)
+    if not video:
+        return False
+    selected = [video]
+    audio = [stream for stream in streams if stream["kind"] == "audio"]
+    if audio:
+        selected.append(next((stream for stream in audio if stream.get("original")), audio[0]))
+    with ThreadPoolExecutor(max_workers=len(selected)) as executor:
+        return any(executor.map(_probe_url, selected))
+
+
+def _parse_result(proc, quality_height):
     try:
         info = json.loads(proc.stdout)
     except (ValueError, TypeError):
-        return fail("Could not open this link.")
+        return None
+    if not isinstance(info, dict):
+        return None
 
     # --no-playlist should prevent this, but unwrap a playlist if one
     # slips through so the first video still opens.
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0] or {}
+    if not isinstance(info, dict):
+        return None
 
-    qualities, streams = choose_streams(info.get("formats") or [], quality_height, info.get("language") or "")
-    if not streams:
-        return fail("No playable video was found for this link.")
-
-    emit(
-        {
-            "title": info.get("title") or "",
-            "durationSeconds": int(info.get("duration") or 0),
-            "qualities": qualities,
-            "streams": streams,
-            "subtitles": collect_subtitles(info),
-        }
+    qualities, streams = choose_streams(
+        info.get("formats") or [],
+        quality_height,
+        info.get("language") or "",
     )
+    if not streams:
+        return None
+    video = next((stream for stream in streams if stream["kind"] == "video"), None)
+    return {
+        "title": info.get("title") or "",
+        "durationSeconds": int(info.get("duration") or 0),
+        "qualities": qualities,
+        "streams": streams,
+        "subtitles": collect_subtitles(info),
+        "_height": int(video.get("height") or 0) if video else 0,
+        "_available_height": max((q["height"] for q in qualities), default=0),
+    }
+
+
+def _result_score(result):
+    return (result["_height"], len(result["streams"]), result["_available_height"])
+
+
+def resolve(url, quality_height):
+    ytdlp = find_ytdlp()
+    if not ytdlp:
+        return fail(MISSING_MESSAGE)
+
+    js_runtime = find_js_runtime()
+    best_result = None
+    timed_out = False
+    hint = ""
+    for player_clients, timeout in ATTEMPTS:
+        command = build_ytdlp_command(ytdlp, url, player_clients, js_runtime)
+        try:
+            proc = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
+            timed_out = True
+        except OSError:
+            return fail(MISSING_MESSAGE)
+
+        if (
+            proc is not None
+            and proc.returncode != 0
+            and js_runtime
+            and "--js-runtimes" in (proc.stderr or "").lower()
+            and any(
+                marker in (proc.stderr or "").lower()
+                for marker in ("unknown option", "unrecognized", "no such option")
+            )
+        ):
+            command = build_ytdlp_command(ytdlp, url, player_clients)
+            try:
+                proc = subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                proc = None
+                timed_out = True
+            except OSError:
+                return fail(MISSING_MESSAGE)
+
+        if proc is None:
+            continue
+        hint = hint or _diagnostic_hint(proc.stderr or "")
+        if proc.returncode != 0:
+            continue
+
+        result = _parse_result(proc, quality_height)
+        if result is None:
+            continue
+        if best_result is None or _result_score(result) > _result_score(best_result):
+            best_result = result
+
+        degraded = result["_available_height"] <= 360
+        if not degraded and not _probe_streams(result["streams"]):
+            best_result = result
+            break
+
+    if best_result is None:
+        message = "Opening this link took too long. Please try again." if timed_out else "Could not open this link."
+        if hint:
+            message += " " + hint
+        return fail(message)
+
+    best_result.pop("_height", None)
+    best_result.pop("_available_height", None)
+    if hint:
+        best_result["hint"] = hint
+    emit(best_result)
     return 0
 
 

@@ -20,12 +20,14 @@ Exit code 0 means the contract held; anything else prints why and exits 1.
 """
 
 import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(ROOT, "main.py")
@@ -37,6 +39,7 @@ MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
 FIXTURE_INFO = {
     "title": "Fixture Video Title",
     "duration": 596,
+    "language": "en",
     "formats": [
         {
             "format_id": "18",
@@ -61,6 +64,16 @@ FIXTURE_INFO = {
             "http_headers": {"User-Agent": "fixture"},
         },
         {
+            "format_id": "136",
+            "url": "https://example.invalid/video-720.mp4",
+            "protocol": "https",
+            "ext": "mp4",
+            "vcodec": "avc1.64001F",
+            "acodec": "none",
+            "height": 720,
+            "tbr": 3000,
+        },
+        {
             "format_id": "140",
             "url": "https://example.invalid/audio.m4a",
             "protocol": "https",
@@ -68,6 +81,30 @@ FIXTURE_INFO = {
             "vcodec": "none",
             "acodec": "mp4a.40.2",
             "abr": 128,
+            "language": "en",
+            "format_note": "English original (default), medium",
+        },
+        {
+            "format_id": "141",
+            "url": "https://example.invalid/audio-es.m4a",
+            "protocol": "https",
+            "ext": "m4a",
+            "vcodec": "none",
+            "acodec": "mp4a.40.2",
+            "abr": 128,
+            "language": "es",
+            "format_note": "Spanish, medium",
+        },
+        {
+            "format_id": "142",
+            "url": "https://example.invalid/audio-fr.m4a",
+            "protocol": "https",
+            "ext": "m4a",
+            "vcodec": "none",
+            "acodec": "mp4a.40.2",
+            "abr": 128,
+            "language": "fr",
+            "format_note": "French, medium",
             "http_headers": {"User-Agent": "fixture"},
         },
         {
@@ -142,36 +179,147 @@ def test_fixture():
     with tempfile.TemporaryDirectory() as tmp:
         fake = os.path.join(tmp, "yt-dlp")
         with open(fake, "w", encoding="utf-8") as fh:
-            fh.write("#!/usr/bin/env python3\n")
-            fh.write("import json, sys\n")
-            fh.write("print(json.dumps(%r))\n" % (FIXTURE_INFO,))
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['LANGPLAYER_TEST_ARGS'], 'a') as log:\n"
+                "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "client = any(arg.startswith('youtube:player_client=') "
+                "for arg in sys.argv)\n"
+                "if os.environ.get('LANGPLAYER_TEST_FAIL_DEFAULT') and not client:\n"
+                "    print('ERROR: SABR client returned no playable formats', "
+                "file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "info = json.loads(%r)\n"
+                "video_url = os.environ.get('VIDEO_URL_GOOD' if client "
+                "else 'VIDEO_URL_BAD')\n"
+                "if video_url:\n"
+                "    for fmt in info['formats']:\n"
+                "        if fmt.get('vcodec') != 'none':\n"
+                "            fmt['url'] = video_url\n"
+                "print(json.dumps(info))\n"
+                % (json.dumps(FIXTURE_INFO),)
+            )
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
 
+        args_file = os.path.join(tmp, "args.jsonl")
+        runtime = os.path.join(tmp, "node")
+        with open(runtime, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(runtime, os.stat(runtime).st_mode | stat.S_IEXEC)
+        env = {
+            "LANGPLAYER_YTDLP_PATH": fake,
+            "LANGPLAYER_TEST_ARGS": args_file,
+            "LANGPLAYER_PLUGIN_NO_PROBE": "1",
+            "LANGPLAYER_JS_RUNTIME_PATH": "node:" + runtime,
+        }
         answer = run_plugin(
-            DEFAULT_TEST_URL, extra_env={"LANGPLAYER_YTDLP_PATH": fake}
+            DEFAULT_TEST_URL, extra_env=env
         )
         title, qualities, streams = check_contract(
             answer, expect_title="Fixture Video Title"
         )
         heights = [q["height"] for q in qualities]
-        if heights != [1080, 360]:
+        if heights != [1080, 720, 360]:
             raise AssertionError("unexpected quality heights: %r" % heights)
-        kinds = [s["kind"] for s in streams]
-        if kinds != ["video", "audio"]:
-            raise AssertionError("expected video+audio streams, got %r" % kinds)
+        if streams[0]["height"] != 720:
+            raise AssertionError("auto quality should cap at 720p: %r" % streams)
+        audios = [s for s in streams if s["kind"] == "audio"]
+        if [s["language"] for s in audios] != ["en", "fr", "es"]:
+            raise AssertionError("audio languages missing or unordered: %r" % audios)
+        if not audios[0]["original"]:
+            raise AssertionError("original audio was not listed first")
         if not answer["subtitles"]:
             raise AssertionError("expected subtitles in fixture answer")
-        print("fixture: title=%r qualities=%s streams=%s subtitles=%d"
-              % (title, heights, kinds, len(answer["subtitles"])))
+        with open(args_file, encoding="utf-8") as fh:
+            command = json.loads(fh.readline())
+        for argument in (
+            "-J",
+            "--no-playlist",
+            "--socket-timeout",
+            "10",
+            "--extractor-retries",
+            "1",
+            "youtube:skip=dash,translated_subs",
+            "--js-runtimes",
+            "node:" + runtime,
+        ):
+            if argument not in command:
+                raise AssertionError("missing command argument %r: %r" % (argument, command))
+        if "--no-warnings" in command:
+            raise AssertionError("--no-warnings hides extractor diagnostics")
+        print("fixture: title=%r qualities=%s audio=%s subtitles=%d"
+              % (title, heights, [s["language"] for s in audios], len(answer["subtitles"])))
 
         # Quality cap is honoured.
         capped = run_plugin(
             DEFAULT_TEST_URL, quality_height=360,
-            extra_env={"LANGPLAYER_YTDLP_PATH": fake},
+            extra_env=env,
         )
         check_contract(capped)
         if capped["streams"][0]["height"] != 360:
             raise AssertionError("quality cap ignored: %r" % capped["streams"])
+
+        # A failed default-client attempt is retried with alternate clients.
+        with open(args_file, "w", encoding="utf-8"):
+            pass
+        fallback_env = dict(env)
+        fallback_env["LANGPLAYER_TEST_FAIL_DEFAULT"] = "1"
+        fallback = run_plugin(DEFAULT_TEST_URL, extra_env=fallback_env)
+        check_contract(fallback)
+        with open(args_file, encoding="utf-8") as fh:
+            commands = [json.loads(line) for line in fh]
+        if len(commands) != 2:
+            raise AssertionError("expected one alternate-client retry: %r" % commands)
+        if not any(
+            argument == "youtube:player_client=web_embedded,visionos,android_vr"
+            for argument in commands[1]
+        ):
+            raise AssertionError("fallback did not use alternate clients: %r" % commands[1])
+        if "hint" not in fallback or "Update yt-dlp" not in fallback["hint"]:
+            raise AssertionError("missing user-facing SABR hint: %r" % fallback)
+
+        # A rejected stream URL triggers an alternate-client attempt.
+        requests = []
+
+        class ProbeHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                status = 403 if self.path == "/bad" else 206
+                self.send_response(status)
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                if status == 206:
+                    self.wfile.write(b"x")
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), ProbeHandler)
+        server_thread = threading.Thread(target=server.serve_forever)
+        server_thread.daemon = True
+        server_thread.start()
+        try:
+            host = "http://127.0.0.1:%d" % server.server_port
+            probe_env = dict(env)
+            probe_env.pop("LANGPLAYER_PLUGIN_NO_PROBE")
+            probe_env["VIDEO_URL_BAD"] = host + "/bad"
+            probe_env["VIDEO_URL_GOOD"] = host + "/good"
+            with open(args_file, "w", encoding="utf-8"):
+                pass
+            probed = run_plugin(DEFAULT_TEST_URL, extra_env=probe_env)
+            check_contract(probed)
+            with open(args_file, encoding="utf-8") as fh:
+                commands = [json.loads(line) for line in fh]
+            if len(commands) != 2 or "/bad" not in requests or "/good" not in requests:
+                raise AssertionError(
+                    "403 probe did not trigger fallback: commands=%r requests=%r"
+                    % (commands, requests)
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2)
 
     # Missing yt-dlp: exact user-facing message, nothing else.
     missing = run_plugin(
