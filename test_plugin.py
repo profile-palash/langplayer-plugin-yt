@@ -11,7 +11,7 @@ Two modes:
 
   python3 test_plugin.py --live [url]
       Runs the plugin against the real yt-dlp found on this machine and a
-      public test video (Big Buck Bunny by default). This is what proves a
+      public multi-audio test video by default. This is what proves a
       new yt-dlp release still works with the plugin. It can fail for
       network reasons (bot checks, rate limits) that say nothing about the
       plugin, which is why CI falls back to --fixture.
@@ -28,14 +28,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.join(ROOT, "main.py")
-DEFAULT_TEST_URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+DEFAULT_TEST_URL = "https://www.youtube.com/watch?v=hUYP14z7zOQ"
 MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
 
-# A trimmed-down yt-dlp -J answer: two video heights (one combined
-# audio+video, one video-only), one audio-only format, subtitles.
+# A trimmed-down yt-dlp -J answer: three video heights, three audio
+# languages, and subtitles.
 FIXTURE_INFO = {
     "title": "Fixture Video Title",
     "duration": 596,
@@ -190,6 +191,14 @@ def test_fixture():
                 "    print('ERROR: SABR client returned no playable formats', "
                 "file=sys.stderr)\n"
                 "    sys.exit(1)\n"
+                "if os.environ.get('LANGPLAYER_TEST_UNKNOWN_JS_OPTION') and "
+                "'--js-runtimes' in sys.argv:\n"
+                "    print('yt-dlp: error: no such option: --js-runtimes', "
+                "file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "if os.environ.get('LANGPLAYER_TEST_FAIL_ALL'):\n"
+                "    print(os.environ['LANGPLAYER_TEST_FAIL_ALL'], file=sys.stderr)\n"
+                "    sys.exit(1)\n"
                 "info = json.loads(%r)\n"
                 "video_url = os.environ.get('VIDEO_URL_GOOD' if client "
                 "else 'VIDEO_URL_BAD')\n"
@@ -276,8 +285,42 @@ def test_fixture():
             for argument in commands[1]
         ):
             raise AssertionError("fallback did not use alternate clients: %r" % commands[1])
+        for argument in ("--no-playlist", "youtube:skip=dash,translated_subs"):
+            if argument not in commands[1]:
+                raise AssertionError("fallback omitted %r: %r" % (argument, commands[1]))
         if "hint" not in fallback or "Update yt-dlp" not in fallback["hint"]:
             raise AssertionError("missing user-facing SABR hint: %r" % fallback)
+
+        # Older yt-dlp versions reject --js-runtimes; retry that attempt once
+        # without the optional flag.
+        with open(args_file, "w", encoding="utf-8"):
+            pass
+        old_ytdlp_env = dict(env)
+        old_ytdlp_env["LANGPLAYER_TEST_UNKNOWN_JS_OPTION"] = "1"
+        old_ytdlp = run_plugin(DEFAULT_TEST_URL, extra_env=old_ytdlp_env)
+        check_contract(old_ytdlp)
+        with open(args_file, encoding="utf-8") as fh:
+            commands = [json.loads(line) for line in fh]
+        if (
+            len(commands) != 2
+            or "--js-runtimes" not in commands[0]
+            or "--js-runtimes" in commands[1]
+        ):
+            raise AssertionError("old yt-dlp compatibility retry failed: %r" % commands)
+
+        # Provider/runtime diagnostics stay actionable without exposing raw
+        # yt-dlp stderr in the user-facing error.
+        with open(args_file, "w", encoding="utf-8"):
+            pass
+        token_env = dict(env)
+        token_env["LANGPLAYER_TEST_FAIL_ALL"] = "ERROR: PO Token required"
+        token_error = run_plugin(DEFAULT_TEST_URL, extra_env=token_env)
+        if (
+            "error" not in token_error
+            or "PO-token provider plugin" not in token_error.get("message", "")
+            or "ERROR:" in token_error.get("message", "")
+        ):
+            raise AssertionError("PO-token diagnostic was not plain and actionable: %r" % token_error)
 
         # A rejected stream URL triggers an alternate-client attempt.
         requests = []
@@ -316,6 +359,22 @@ def test_fixture():
                     "403 probe did not trigger fallback: commands=%r requests=%r"
                     % (commands, requests)
                 )
+
+            # If all client URLs fail their probes, return the final streams
+            # instead of converting the transient probe result into an error.
+            requests[:] = []
+            with open(args_file, "w", encoding="utf-8"):
+                pass
+            all_bad_env = dict(probe_env)
+            all_bad_env["VIDEO_URL_GOOD"] = host + "/bad"
+            all_bad = run_plugin(DEFAULT_TEST_URL, extra_env=all_bad_env)
+            check_contract(all_bad)
+            with open(args_file, encoding="utf-8") as fh:
+                commands = [json.loads(line) for line in fh]
+            if len(commands) != 3 or all_bad["streams"][0]["url"] != host + "/bad":
+                raise AssertionError(
+                    "all-bad probes should return the last streams: %r" % all_bad
+                )
         finally:
             server.shutdown()
             server.server_close()
@@ -333,12 +392,15 @@ def test_fixture():
 
 
 def test_live(url):
+    started = time.perf_counter()
     answer = run_plugin(url)
+    elapsed = time.perf_counter() - started
     title, qualities, streams = check_contract(answer)
     print("live: title=%r" % title)
     print("live: qualities=%s" % [q["label"] for q in qualities])
     print("live: streams=%s" % [(s["kind"], s.get("height")) for s in streams])
     print("live: subtitles=%d" % len(answer["subtitles"]))
+    print("live: resolve_seconds=%.2f (selected stream URLs range-probed)" % elapsed)
     print("LIVE TEST PASSED")
 
 

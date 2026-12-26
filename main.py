@@ -123,6 +123,8 @@ def find_js_runtime():
         "deno": [
             os.path.join(home, ".deno", "bin", "deno"),
             os.path.join(home, ".deno", "bin", "deno.exe"),
+            "/usr/local/bin/deno",
+            "/opt/homebrew/bin/deno",
         ],
         "node": [
             os.path.join(home, ".local", "bin", "node"),
@@ -138,6 +140,8 @@ def find_js_runtime():
         "bun": [
             os.path.join(home, ".bun", "bin", "bun"),
             os.path.join(home, ".bun", "bin", "bun.exe"),
+            "/usr/local/bin/bun",
+            "/opt/homebrew/bin/bun",
         ],
     }
     if local_app_data:
@@ -499,6 +503,9 @@ def resolve(url, quality_height):
 
     js_runtime = find_js_runtime()
     best_result = None
+    last_probe_bad_result = None
+    probe_count = 0
+    all_probes_bad = True
     timed_out = False
     hint = ""
     for player_clients, timeout in ATTEMPTS:
@@ -555,10 +562,18 @@ def resolve(url, quality_height):
             best_result = result
 
         degraded = result["_available_height"] <= 360
-        if not degraded and not _probe_streams(result["streams"]):
+        probe_bad = _probe_streams(result["streams"])
+        probe_count += 1
+        if probe_bad:
+            last_probe_bad_result = result
+        else:
+            all_probes_bad = False
+        if not degraded and not probe_bad:
             best_result = result
             break
 
+    if probe_count and all_probes_bad and last_probe_bad_result is not None:
+        best_result = last_probe_bad_result
     if best_result is None:
         message = "Opening this link took too long. Please try again." if timed_out else "Could not open this link."
         if hint:
