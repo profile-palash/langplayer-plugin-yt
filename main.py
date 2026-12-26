@@ -503,12 +503,13 @@ def resolve(url, quality_height):
 
     js_runtime = find_js_runtime()
     best_result = None
+    best_probe_good_result = None
     last_probe_bad_result = None
     probe_count = 0
     all_probes_bad = True
     timed_out = False
     hint = ""
-    for player_clients, timeout in ATTEMPTS:
+    for attempt_index, (player_clients, timeout) in enumerate(ATTEMPTS):
         command = build_ytdlp_command(ytdlp, url, player_clients, js_runtime)
         try:
             proc = subprocess.run(
@@ -568,11 +569,25 @@ def resolve(url, quality_height):
             last_probe_bad_result = result
         else:
             all_probes_bad = False
+            if (
+                best_probe_good_result is None
+                or _result_score(result) > _result_score(best_probe_good_result)
+            ):
+                best_probe_good_result = result
         if not degraded and not probe_bad:
-            best_result = result
+            break
+        if (
+            attempt_index == 1
+            and degraded
+            and not probe_bad
+            and best_probe_good_result is not None
+            and best_probe_good_result["_available_height"] <= 360
+        ):
             break
 
-    if probe_count and all_probes_bad and last_probe_bad_result is not None:
+    if best_probe_good_result is not None:
+        best_result = best_probe_good_result
+    elif probe_count and all_probes_bad and last_probe_bad_result is not None:
         best_result = last_probe_bad_result
     if best_result is None:
         message = "Opening this link took too long. Please try again." if timed_out else "Could not open this link."

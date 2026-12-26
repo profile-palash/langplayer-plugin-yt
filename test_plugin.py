@@ -200,9 +200,33 @@ def test_fixture():
                 "    print(os.environ['LANGPLAYER_TEST_FAIL_ALL'], file=sys.stderr)\n"
                 "    sys.exit(1)\n"
                 "info = json.loads(%r)\n"
+                "scenario = os.environ.get('LANGPLAYER_TEST_SCENARIO')\n"
+                "client_arg = next((arg for arg in sys.argv if "
+                "arg.startswith('youtube:player_client=')), '')\n"
+                "if scenario and client_arg == "
+                "'youtube:player_client=android_vr,web_safari,mweb':\n"
+                "    print('ERROR: later attempt intentionally unavailable', "
+                "file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "if scenario == 'lowres' or (scenario == 'good360_bad720' "
+                "and not client_arg):\n"
+                "    info['formats'] = [fmt for fmt in info['formats'] "
+                "if not fmt.get('height') or fmt['height'] <= 360]\n"
+                "if scenario == 'lowres':\n"
+                "    scenario_url = os.environ['VIDEO_URL_LOW']\n"
+                "elif scenario == 'good360_bad720' and not client_arg:\n"
+                "    scenario_url = os.environ['VIDEO_URL_LOW']\n"
+                "elif scenario == 'good360_bad720':\n"
+                "    scenario_url = os.environ['VIDEO_URL_BAD']\n"
+                "else:\n"
+                "    scenario_url = None\n"
+                "if scenario_url:\n"
+                "    for fmt in info['formats']:\n"
+                "        if fmt.get('vcodec') != 'none':\n"
+                "            fmt['url'] = scenario_url\n"
                 "video_url = os.environ.get('VIDEO_URL_GOOD' if client "
                 "else 'VIDEO_URL_BAD')\n"
-                "if video_url:\n"
+                "if video_url and not scenario:\n"
                 "    for fmt in info['formats']:\n"
                 "        if fmt.get('vcodec') != 'none':\n"
                 "            fmt['url'] = video_url\n"
@@ -374,6 +398,46 @@ def test_fixture():
             if len(commands) != 3 or all_bad["streams"][0]["url"] != host + "/bad":
                 raise AssertionError(
                     "all-bad probes should return the last streams: %r" % all_bad
+                )
+
+            # A good 360p result must beat a higher-resolution candidate
+            # whose URL is known-bad, even when the final attempt fails.
+            with open(args_file, "w", encoding="utf-8"):
+                pass
+            good360_env = dict(probe_env)
+            good360_env["LANGPLAYER_TEST_SCENARIO"] = "good360_bad720"
+            good360_env["VIDEO_URL_LOW"] = host + "/good360"
+            good360 = run_plugin(DEFAULT_TEST_URL, extra_env=good360_env)
+            check_contract(good360)
+            with open(args_file, encoding="utf-8") as fh:
+                commands = [json.loads(line) for line in fh]
+            if (
+                len(commands) != 3
+                or good360["streams"][0]["height"] != 360
+                or good360["streams"][0]["url"] != host + "/good360"
+            ):
+                raise AssertionError(
+                    "probe-good 360p must beat probe-bad 720p: %r" % good360
+                )
+
+            # When both initial clients confirm a <=360p stream, stop before
+            # the final alternate-client attempt.
+            with open(args_file, "w", encoding="utf-8"):
+                pass
+            lowres_env = dict(probe_env)
+            lowres_env["LANGPLAYER_TEST_SCENARIO"] = "lowres"
+            lowres_env["VIDEO_URL_LOW"] = host + "/good-low"
+            lowres = run_plugin(DEFAULT_TEST_URL, extra_env=lowres_env)
+            check_contract(lowres)
+            with open(args_file, encoding="utf-8") as fh:
+                commands = [json.loads(line) for line in fh]
+            if (
+                len(commands) != 2
+                or lowres["streams"][0]["height"] != 360
+                or lowres["streams"][0]["url"] != host + "/good-low"
+            ):
+                raise AssertionError(
+                    "low-resolution result should stop after attempt B: %r" % lowres
                 )
         finally:
             server.shutdown()
