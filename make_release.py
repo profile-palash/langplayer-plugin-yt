@@ -26,7 +26,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ZIP_NAME = "langplayer-ytdlp-plugin.zip"
-PACKAGE_FILES = ["plugin.json", "main.py", "README.md"]
+PACKAGE_FILES = ["plugin.json", "main.py", "tools.json", "README.md"]
 DOWNLOAD_URL = (
     "https://github.com/profile-palash/langplayer-plugin-yt"
     "/releases/download/v{version}/" + ZIP_NAME

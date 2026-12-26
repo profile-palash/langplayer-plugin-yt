@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LangPlayer source plugin: YouTube links via the user's own yt-dlp.
+"""LangPlayer source plugin: YouTube links via managed yt-dlp.
 
 Protocol (apiVersion 1):
   stdin : {"action": "resolve", "url": "<url>", "qualityHeight": <int>}
@@ -16,27 +16,545 @@ Protocol (apiVersion 1):
                           "format": str, "auto": bool}, ...]}
        or {"error": "message", "message": "<user-facing text>"}
 
-This plugin never bundles or downloads yt-dlp. It only runs a copy the
-user has already installed (found on PATH, in a common install location,
-or pointed to by the LANGPLAYER_YTDLP_PATH environment variable).
+Tools are fetched only from their official HTTPS GitHub releases and
+SHA-256 verified before execution. They are stored outside the replaceable
+plugin directory, in per-user app data.
 """
 
+import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
-MISSING_MESSAGE = "Please install yt-dlp on your computer to open this link."
+MISSING_MESSAGE = (
+    "Could not set up YouTube playback. Check your internet connection and try again."
+)
 JS_RUNTIME_NAMES = ("deno", "node", "quickjs", "bun")
+PLUGIN_ID = "io.github.profile_palash.langplayer.ytdlp"
+ROOT = os.path.dirname(os.path.abspath(__file__))
+STATE_NAME = "tools-state.json"
+LOCK_NAME = ".tools.lock"
+WEEK = 7 * 24 * 60 * 60
+RETRY = 24 * 60 * 60
+LOCK_STALE = 10 * 60
+USER_AGENT = "LangPlayer-YouTube-Plugin"
+OFFICIAL_REPOSITORIES = {
+    "yt-dlp": "yt-dlp/yt-dlp",
+    "deno": "denoland/deno",
+}
 ATTEMPTS = (
     (None, 30),
     ("web_embedded,visionos,android_vr", 25),
     ("android_vr,web_safari,mweb", 25),
 )
+
+
+def plugin_data_dir():
+    override = os.environ.get("LANGPLAYER_YT_PLUGIN_DATA", "").strip()
+    if override:
+        return os.path.abspath(override)
+    return os.path.normpath(
+        os.path.join(ROOT, "..", "..", "plugin-data", PLUGIN_ID)
+    )
+
+
+def platform_assets(system=None, machine=None, libc=None, os_release=""):
+    """Map a platform tuple to official release asset names."""
+    system = (system or platform.system()).lower()
+    machine = (machine or platform.machine()).lower()
+    machine = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(
+        machine, machine
+    )
+    if system == "windows":
+        ytdlp = {
+            "x86_64": "yt-dlp.exe",
+            "arm64": "yt-dlp_arm64.exe",
+            "i386": "yt-dlp_x86.exe",
+            "i686": "yt-dlp_x86.exe",
+            "x86": "yt-dlp_x86.exe",
+        }.get(machine)
+        deno = {
+            "x86_64": "deno-x86_64-pc-windows-msvc.zip",
+            "arm64": "deno-aarch64-pc-windows-msvc.zip",
+        }.get(machine)
+        return ytdlp, deno
+    if system == "darwin":
+        deno = {
+            "x86_64": "deno-x86_64-apple-darwin.zip",
+            "arm64": "deno-aarch64-apple-darwin.zip",
+        }.get(machine)
+        return ("yt-dlp_macos" if machine in ("x86_64", "arm64") else None), deno
+    if system == "linux":
+        release_info = os_release.lower()
+        musl = (
+            "musl" in (libc or "").lower()
+            or "musl" in release_info
+            or "alpine" in release_info
+        )
+        if musl:
+            ytdlp = {
+                "x86_64": "yt-dlp_musllinux",
+                "arm64": "yt-dlp_musllinux_aarch64",
+            }.get(machine)
+            return ytdlp, None
+        ytdlp = {
+            "x86_64": "yt-dlp_linux",
+            "arm64": "yt-dlp_linux_aarch64",
+            "armv7l": "yt-dlp_linux_armv7l.zip",
+            "armv7": "yt-dlp_linux_armv7l.zip",
+        }.get(machine)
+        deno = {
+            "x86_64": "deno-x86_64-unknown-linux-gnu.zip",
+            "arm64": "deno-aarch64-unknown-linux-gnu.zip",
+        }.get(machine)
+        return ytdlp, deno
+    return None, None
+
+
+def detected_platform_assets():
+    libc = platform.libc_ver()[0]
+    release = ""
+    try:
+        with open("/etc/os-release", encoding="utf-8") as fh:
+            release = fh.read()
+    except OSError:
+        pass
+    if not libc:
+        for path in ("/lib", "/lib64", "/usr/lib"):
+            try:
+                if any(name.startswith("ld-musl-") for name in os.listdir(path)):
+                    libc = "musl"
+                    break
+            except OSError:
+                pass
+    return platform_assets(platform.system(), platform.machine(), libc, release)
+
+
+def _read_pins():
+    with open(os.path.join(ROOT, "tools.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _state_path(data_dir):
+    return os.path.join(data_dir, STATE_NAME)
+
+
+def _read_state(data_dir):
+    try:
+        with open(_state_path(data_dir), encoding="utf-8") as fh:
+            value = json.load(fh)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_state(data_dir, state):
+    temporary = _state_path(data_dir) + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, sort_keys=True)
+    os.replace(temporary, _state_path(data_dir))
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download(url, destination):
+    if not url.startswith("https://github.com/"):
+        raise ValueError("tool downloads must use official GitHub HTTPS URLs")
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    partial = destination + ".part"
+    offset = os.path.getsize(partial) if os.path.exists(partial) else 0
+    headers = {"User-Agent": USER_AGENT}
+    if offset:
+        headers["Range"] = "bytes=%d-" % offset
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        append = offset > 0 and getattr(response, "status", None) == 206
+        with open(partial, "ab" if append else "wb") as fh:
+            shutil.copyfileobj(response, fh, 1024 * 1024)
+    return partial
+
+
+def _verify_download(partial, expected_hash):
+    if _sha256(partial).lower() != expected_hash.lower():
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise ValueError("download checksum mismatch")
+
+
+@contextmanager
+def _tool_lock(data_dir):
+    os.makedirs(data_dir, exist_ok=True)
+    lock_path = os.path.join(data_dir, LOCK_NAME)
+    try:
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            if time.time() - os.path.getmtime(lock_path) > LOCK_STALE:
+                os.remove(lock_path)
+                descriptor = os.open(
+                    lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                )
+            else:
+                raise
+        except OSError:
+            raise RuntimeError("another tool setup is in progress")
+    try:
+        os.write(descriptor, str(os.getpid()).encode("ascii"))
+        os.close(descriptor)
+        yield
+    finally:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def _replace_binary(partial, target):
+    old = target + ".old"
+    if os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    try:
+        os.replace(partial, target)
+    except PermissionError:
+        if not os.path.exists(target):
+            raise
+        os.replace(target, old)
+        try:
+            os.replace(partial, target)
+        except OSError:
+            os.replace(old, target)
+            raise
+
+
+def _extract_deno(archive_path, destination, windows=False):
+    expected = "deno.exe" if windows else "deno"
+    partial = destination + ".part"
+    with zipfile.ZipFile(archive_path) as archive:
+        candidates = [
+            item
+            for item in archive.infolist()
+            if item.filename == expected
+            and not item.is_dir()
+            and not item.filename.startswith(("/", "\\"))
+            and ".." not in item.filename.replace("\\", "/").split("/")
+        ]
+        if len(candidates) != 1:
+            raise ValueError("runtime archive has no safe executable member")
+        with archive.open(candidates[0]) as source, open(partial, "wb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+    if not windows:
+        os.chmod(partial, 0o755)
+    _replace_binary(partial, destination)
+
+
+def _extract_ytdlp(archive_path, asset, destination):
+    expected = asset[:-4]
+    partial = destination + ".part"
+    with zipfile.ZipFile(archive_path) as archive:
+        candidates = [
+            item
+            for item in archive.infolist()
+            if item.filename == expected
+            and not item.is_dir()
+            and not item.filename.startswith(("/", "\\"))
+            and ".." not in item.filename.replace("\\", "/").split("/")
+        ]
+        if len(candidates) != 1:
+            raise ValueError("yt-dlp archive has no safe executable member")
+        with archive.open(candidates[0]) as source, open(partial, "wb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+    if os.name != "nt":
+        os.chmod(partial, 0o755)
+    _replace_binary(partial, destination)
+
+
+def _pinned_install(tool, asset, data_dir, pins):
+    record = pins[tool]
+    if record.get("repository") != OFFICIAL_REPOSITORIES[tool]:
+        raise ValueError("tool repository is not an official source")
+    expected_hash = record["assets"].get(asset)
+    if not expected_hash:
+        raise ValueError("no pinned checksum for selected asset")
+    filename = "yt-dlp" + (".exe" if asset.endswith(".exe") else "")
+    if tool == "deno":
+        filename = "deno.exe" if asset.endswith("windows-msvc.zip") else "deno"
+    target = os.path.join(data_dir, filename)
+    url = "https://github.com/%s/releases/download/%s/%s" % (
+        record["repository"],
+        record["tag"],
+        asset,
+    )
+    zipped = asset.endswith(".zip")
+    download_target = target + ".download" if tool == "deno" or zipped else target
+    partial = _download(url, download_target)
+    try:
+        _verify_download(partial, expected_hash)
+        if tool == "deno":
+            _extract_deno(partial, target, filename.endswith(".exe"))
+            os.remove(partial)
+        elif zipped:
+            _extract_ytdlp(partial, asset, target)
+            os.remove(partial)
+        else:
+            if os.name != "nt":
+                os.chmod(partial, 0o755)
+            _replace_binary(partial, target)
+    except Exception:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _api_release(repository):
+    request = urllib.request.Request(
+        "https://api.github.com/repos/%s/releases/latest" % repository,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        release = json.load(response)
+    if release.get("draft") or release.get("prerelease"):
+        raise ValueError("latest release is not stable")
+    return release
+
+
+def _release_checksum(repository, tag, asset, tool):
+    if tool == "yt-dlp":
+        checksum_asset = "SHA2-256SUMS"
+    else:
+        checksum_asset = asset + ".sha256sum"
+    url = "https://github.com/%s/releases/download/%s/%s" % (
+        repository,
+        tag,
+        checksum_asset,
+    )
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        text = response.read().decode("utf-8", "replace")
+    for line in text.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 2 and fields[0].lower().startswith("sha256:"):
+            digest = fields[0].split(":", 1)[1]
+            name = fields[-1].lstrip("*")
+        elif len(fields) >= 2 and len(fields[0]) == 64:
+            digest, name = fields[0], fields[-1].lstrip("*")
+        elif tool == "deno" and line.strip().lower().startswith("hash"):
+            digest = line.split(":", 1)[1].strip()
+            name = asset
+        else:
+            continue
+        if name == asset and len(digest) == 64:
+            return digest.lower()
+    raise ValueError("release checksum does not contain selected asset")
+
+
+def _update_asset(tool, asset, target, release):
+    repository = "yt-dlp/yt-dlp" if tool == "yt-dlp" else "denoland/deno"
+    tag = release["tag_name"]
+    api_assets = {item["name"]: item for item in release.get("assets", [])}
+    api_asset = api_assets.get(asset)
+    if not api_asset:
+        raise ValueError("release does not contain selected asset")
+    api_digest = (api_asset.get("digest") or "").lower()
+    if not api_digest.startswith("sha256:"):
+        raise ValueError("release API has no SHA-256 digest")
+    expected_api_hash = api_digest.split(":", 1)[1]
+    expected_file_hash = _release_checksum(repository, tag, asset, tool)
+    if expected_api_hash != expected_file_hash:
+        raise ValueError("release API and checksum file disagree")
+    url = "https://github.com/%s/releases/download/%s/%s" % (
+        repository,
+        tag,
+        asset,
+    )
+    partial = _download(url, target + ".download" if tool == "deno" else target)
+    try:
+        _verify_download(partial, expected_api_hash)
+        if tool == "deno":
+            _extract_deno(
+                partial, target, asset.endswith("windows-msvc.zip")
+            )
+            os.remove(partial)
+        elif asset.endswith(".zip"):
+            _extract_ytdlp(partial, asset, target)
+            os.remove(partial)
+        else:
+            if os.name != "nt":
+                os.chmod(partial, 0o755)
+            _replace_binary(partial, target)
+    except Exception:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
+
+
+def _update_tools(data_dir, ytdlp_asset, deno_asset):
+    state = _read_state(data_dir)
+    failed = False
+    try:
+        with _tool_lock(data_dir):
+            for tool, asset in (("yt-dlp", ytdlp_asset), ("deno", deno_asset)):
+                if not asset:
+                    continue
+                target = os.path.join(
+                    data_dir, ("yt-dlp.exe" if asset.endswith(".exe") else "yt-dlp")
+                    if tool == "yt-dlp"
+                    else ("deno.exe" if asset.endswith("windows-msvc.zip") else "deno")
+                )
+                try:
+                    release = _api_release(
+                        "yt-dlp/yt-dlp" if tool == "yt-dlp" else "denoland/deno"
+                    )
+                    version = release["tag_name"].lstrip("v")
+                    if version != state.get("versions", {}).get(tool):
+                        _update_asset(tool, asset, target, release)
+                    state.setdefault("versions", {})[tool] = version
+                except Exception:
+                    failed = True
+            state["last_check"] = time.time()
+            if failed:
+                state["retry_after"] = state["last_check"] + RETRY
+            else:
+                state.pop("retry_after", None)
+            _write_state(data_dir, state)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _start_background_update(data_dir, ytdlp_asset, deno_asset):
+    state = _read_state(data_dir)
+    now = time.time()
+    elapsed = now - float(state.get("last_check") or 0)
+    retry_after = float(state.get("retry_after") or 0)
+    if retry_after > now or (retry_after == 0 and elapsed < WEEK):
+        return
+    state["last_check"] = now
+    state.pop("retry_after", None)
+    _write_state(data_dir, state)
+    command = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "--update-tools",
+        ytdlp_asset or "",
+        deno_asset or "",
+    ]
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        options["start_new_session"] = True
+    try:
+        subprocess.Popen(command, **options)
+    except OSError:
+        state["retry_after"] = now + RETRY
+        _write_state(data_dir, state)
+
+
+def _cleanup_old_binaries(data_dir):
+    for name in ("yt-dlp.old", "yt-dlp.exe.old", "deno.old", "deno.exe.old"):
+        try:
+            os.remove(os.path.join(data_dir, name))
+        except OSError:
+            pass
+
+
+def _ensure_managed_tools(want_deno):
+    ytdlp_asset, deno_asset = detected_platform_assets()
+    if not ytdlp_asset:
+        return None, None
+    data_dir = plugin_data_dir()
+    pins = _read_pins()
+    ytdlp_name = "yt-dlp.exe" if ytdlp_asset.endswith(".exe") else "yt-dlp"
+    deno_name = "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno"
+    ytdlp_path = os.path.join(data_dir, ytdlp_name)
+    deno_path = os.path.join(data_dir, deno_name) if deno_asset and want_deno else None
+    _cleanup_old_binaries(data_dir)
+    existing_ytdlp = _is_executable(ytdlp_path)
+    existing_deno = _is_executable(deno_path) if deno_path else False
+    if existing_ytdlp:
+        if want_deno and not existing_deno and deno_asset:
+            state = _read_state(data_dir)
+            if float(state.get("deno_retry_after") or 0) <= time.time():
+                try:
+                    with _tool_lock(data_dir):
+                        _pinned_install("deno", deno_asset, data_dir, pins)
+                    existing_deno = _is_executable(deno_path)
+                    if existing_deno:
+                        state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
+                        state.pop("deno_retry_after", None)
+                    else:
+                        state["deno_retry_after"] = time.time() + RETRY
+                    _write_state(data_dir, state)
+                except Exception:
+                    state["deno_retry_after"] = time.time() + RETRY
+                    try:
+                        _write_state(data_dir, state)
+                    except OSError:
+                        pass
+        try:
+            _start_background_update(
+                data_dir, ytdlp_asset, deno_asset if existing_deno else None
+            )
+        except OSError:
+            pass
+        return ytdlp_path, deno_path if existing_deno else None
+    try:
+        with _tool_lock(data_dir):
+            tasks = {}
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                tasks[executor.submit(_pinned_install, "yt-dlp", ytdlp_asset, data_dir, pins)] = "yt-dlp"
+                if want_deno and deno_asset and not existing_deno:
+                    tasks[executor.submit(_pinned_install, "deno", deno_asset, data_dir, pins)] = "deno"
+                results = {}
+                for future, name in tasks.items():
+                    try:
+                        results[name] = future.result()
+                    except Exception:
+                        results[name] = None
+            if results.get("yt-dlp"):
+                state = _read_state(data_dir)
+                state.setdefault("versions", {})["yt-dlp"] = pins["yt-dlp"]["version"]
+                if results.get("deno"):
+                    state["versions"]["deno"] = pins["deno"]["version"]
+                elif want_deno and deno_asset:
+                    state["deno_retry_after"] = time.time() + RETRY
+                state["last_check"] = time.time()
+                _write_state(data_dir, state)
+                return results["yt-dlp"], results.get("deno")
+    except (OSError, RuntimeError):
+        pass
+    return (ytdlp_path if _is_executable(ytdlp_path) else None,
+            deno_path if deno_path and _is_executable(deno_path) else None)
 
 
 def emit(payload):
@@ -412,18 +930,13 @@ def _diagnostic_hint(stderr):
             "signature solving",
         )
     ):
-        return (
-            "Update yt-dlp and install a supported JavaScript runtime "
-            "(deno, node, quickjs, or bun); see README."
-        )
+        return "YouTube could not provide a playable stream; try again later."
     if "po token" in detail or "po_token" in detail:
-        return (
-            "Update yt-dlp and check your PO-token provider plugin; see README."
-        )
+        return "YouTube requires an unavailable verification token for this video."
     if "sabr" in detail:
-        return "Update yt-dlp; this YouTube client returned no playable formats. See README."
+        return "This YouTube client returned no playable formats; try again later."
     if any(marker in detail for marker in ("sign in to confirm", "not a bot", "429")):
-        return "YouTube is blocking or rate-limiting this request; try again later. See README."
+        return "YouTube is blocking or rate-limiting this request; try again later."
     return ""
 
 
@@ -497,11 +1010,27 @@ def _result_score(result):
 
 
 def resolve(url, quality_height):
-    ytdlp = find_ytdlp()
+    override_set = bool(os.environ.get("LANGPLAYER_YTDLP_PATH", "").strip())
+    js_override_set = bool(os.environ.get("LANGPLAYER_JS_RUNTIME_PATH", "").strip())
+    user_runtime = find_js_runtime()
+    if override_set:
+        ytdlp = find_ytdlp()
+        deno_path = None
+    else:
+        try:
+            ytdlp, deno_path = _ensure_managed_tools(
+                not js_override_set and not user_runtime
+            )
+        except Exception:
+            ytdlp, deno_path = None, None
+        if not ytdlp:
+            ytdlp = find_ytdlp()
     if not ytdlp:
         return fail(MISSING_MESSAGE)
 
-    js_runtime = find_js_runtime()
+    js_runtime = user_runtime
+    if not js_override_set and not js_runtime and deno_path:
+        js_runtime = ("deno", deno_path)
     best_result = None
     best_probe_good_result = None
     last_probe_bad_result = None
@@ -604,6 +1133,15 @@ def resolve(url, quality_height):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--update-tools":
+        if len(sys.argv) != 4:
+            return 2
+        _update_tools(
+            plugin_data_dir(),
+            sys.argv[2] or None,
+            sys.argv[3] or None,
+        )
+        return 0
     try:
         request = json.loads(sys.stdin.read() or "{}")
     except ValueError:

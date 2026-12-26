@@ -1,32 +1,26 @@
 #!/usr/bin/env python3
-"""Daily yt-dlp check + automatic plugin release (used by CI).
+"""Weekly managed-tool pin check + automatic plugin release (used by CI).
 
 What it does, in order:
 
-1. Ask GitHub for the latest *stable* yt-dlp release
-   (``GET /repos/yt-dlp/yt-dlp/releases/latest`` — GitHub's "latest"
-   endpoint already excludes prereleases/nightlies).
-2. Compare it with the version recorded in ``tested-yt-dlp-version.txt``.
-   Same (or older) and no ``--force``: print that and stop, exit 0.
-3. Newer: the caller (CI) has already installed that exact yt-dlp and run
-   the contract test; this script then bumps the plugin patch version in
-   ``plugin.json``, records the new tested yt-dlp version, and rebuilds
-   ``latest.json`` + the zip via ``make_release.py``.
+1. Ask GitHub for the latest stable yt-dlp and Deno releases.
+2. Compare them with the versions pinned in ``tools.json``.
+3. If either is newer, refresh official per-asset checksums, bump the
+   plugin patch version, and rebuild ``latest.json`` + the zip.
 
 The workflow then commits those three files, tags ``v<version>`` and
 creates the GitHub release itself. (A tag pushed with the workflow's
 GITHUB_TOKEN does not trigger the tag-based release workflow, so the
 auto-release workflow must publish the release directly.)
 
-Nothing here downloads or bundles yt-dlp into the plugin. CI installs it
-only to test against; users keep using their own copy.
+CI tests the plugin's managed-download path. No executable is bundled.
 
 Usage:
     python3 auto_release.py --check
         Print latest/tested versions and whether a release is due.
         Writes ``key=value`` lines to $GITHUB_OUTPUT when set.
-    python3 auto_release.py --apply --yt-dlp-version 2026.12.12
-        Bump plugin patch version, record tested version, rebuild package.
+    python3 auto_release.py --apply --yt-dlp-version 2026.12.12 --deno-version 2.9.10
+        Refresh tool pins, bump plugin patch version, rebuild package.
     python3 auto_release.py --check --yt-dlp-version 2026.99.99
         Pretend this is the latest stable (local testing / manual runs).
 """
@@ -41,7 +35,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TESTED_FILE = os.path.join(ROOT, "tested-yt-dlp-version.txt")
 MANIFEST = os.path.join(ROOT, "plugin.json")
-LATEST_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+TOOLS_FILE = os.path.join(ROOT, "tools.json")
 
 
 def parse_version(text):
@@ -61,9 +55,9 @@ def read_tested_version():
         return ""
 
 
-def fetch_latest_stable():
+def fetch_latest_stable(repository):
     request = urllib.request.Request(
-        LATEST_RELEASE_API,
+        "https://api.github.com/repos/%s/releases/latest" % repository,
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "langplayer-plugin-yt-auto-release",
@@ -75,8 +69,63 @@ def fetch_latest_stable():
     with urllib.request.urlopen(request, timeout=30) as response:
         data = json.load(response)
     if data.get("prerelease") or data.get("draft"):
-        raise SystemExit("Latest yt-dlp release is not stable; refusing.")
+        raise SystemExit("Latest %s release is not stable; refusing." % repository)
     return data["tag_name"].strip().lstrip("v")
+
+
+def fetch_asset_hash(url, deno=False):
+    request = urllib.request.Request(url, headers={"User-Agent": "langplayer-plugin-yt-auto-release"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        text = response.read().decode("utf-8", "replace")
+    if deno:
+        for line in text.splitlines():
+            if line.strip().lower().startswith("hash"):
+                return line.split(":", 1)[1].strip().lower()
+        raise ValueError("Deno checksum file has no Hash field: %s" % url)
+    for line in text.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 2 and fields[-1].lstrip("*") == url.rsplit("/", 1)[-1]:
+            return fields[0].lower()
+    raise ValueError("yt-dlp checksum file has no entry for %s" % url)
+
+
+def update_pins(yt_dlp_version, deno_version):
+    with open(TOOLS_FILE, encoding="utf-8") as fh:
+        tools = json.load(fh)
+    ytdlp = tools["yt-dlp"]
+    ytdlp_tag = yt_dlp_version
+    ytdlp_sums_url = (
+        "https://github.com/yt-dlp/yt-dlp/releases/download/%s/SHA2-256SUMS"
+        % ytdlp_tag
+    )
+    request = urllib.request.Request(ytdlp_sums_url, headers={"User-Agent": "langplayer-plugin-yt-auto-release"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        sums = response.read().decode("utf-8", "replace")
+    ytdlp_hashes = {}
+    for line in sums.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 2:
+            ytdlp_hashes[fields[-1].lstrip("*")] = fields[0].lower()
+    for asset in ytdlp["assets"]:
+        if asset not in ytdlp_hashes:
+            raise ValueError("yt-dlp checksum missing for %s" % asset)
+        ytdlp["assets"][asset] = ytdlp_hashes[asset]
+    ytdlp["version"] = yt_dlp_version
+    ytdlp["tag"] = ytdlp_tag
+
+    deno = tools["deno"]
+    deno_tag = "v" + deno_version.lstrip("v")
+    for asset in deno["assets"]:
+        url = "https://github.com/denoland/deno/releases/download/%s/%s.sha256sum" % (
+            deno_tag,
+            asset,
+        )
+        deno["assets"][asset] = fetch_asset_hash(url, deno=True)
+    deno["version"] = deno_version.lstrip("v")
+    deno["tag"] = deno_tag
+    with open(TOOLS_FILE, "w", encoding="utf-8") as fh:
+        json.dump(tools, fh, indent=2)
+        fh.write("\n")
 
 
 def write_outputs(values):
@@ -93,23 +142,37 @@ def bump_patch(version):
     return "%d.%d.%d" % (major, minor, patch + 1)
 
 
-def check(latest, force):
+def check(latest, latest_deno, force):
     tested = read_tested_version()
-    due = force or not tested or parse_version(latest) > parse_version(tested)
+    with open(TOOLS_FILE, encoding="utf-8") as fh:
+        pins = json.load(fh)
+    pinned_deno = pins["deno"]["version"]
+    due = (
+        force
+        or not tested
+        or parse_version(latest) > parse_version(tested)
+        or parse_version(latest_deno) > parse_version(pinned_deno)
+    )
     print("latest stable yt-dlp : %s" % latest)
     print("recorded tested      : %s" % (tested or "(none)"))
+    print("latest stable Deno   : %s" % latest_deno)
+    print("pinned Deno          : %s" % pinned_deno)
     print("release due          : %s" % ("yes" if due else "no"))
+    if due:
+        update_pins(latest, latest_deno)
     write_outputs(
         {
             "yt_dlp_version": latest,
             "tested_version": tested,
+            "deno_version": latest_deno,
             "release_due": "true" if due else "false",
         }
     )
     return 0
 
 
-def apply(latest):
+def apply(latest, latest_deno):
+    update_pins(latest, latest_deno)
     with open(MANIFEST, encoding="utf-8") as fh:
         manifest = json.load(fh)
     old_version = manifest["version"]
@@ -127,8 +190,13 @@ def apply(latest):
     )
     print("plugin version: %s -> %s" % (old_version, new_version))
     print("tested yt-dlp : %s" % latest)
+    print("pinned Deno   : %s" % latest_deno)
     write_outputs(
-        {"plugin_version": new_version, "yt_dlp_version": latest}
+        {
+            "plugin_version": new_version,
+            "yt_dlp_version": latest,
+            "deno_version": latest_deno,
+        }
     )
     return 0
 
@@ -141,13 +209,20 @@ def main():
                         help="release even if the tested version is current")
     parser.add_argument("--yt-dlp-version",
                         help="override the latest-stable lookup (testing)")
+    parser.add_argument("--deno-version",
+                        help="override the latest-stable Deno lookup (testing)")
     args = parser.parse_args()
     if args.check == args.apply:
         parser.error("pass exactly one of --check or --apply")
-    latest = (args.yt_dlp_version or fetch_latest_stable()).strip().lstrip("v")
+    latest = (
+        args.yt_dlp_version or fetch_latest_stable("yt-dlp/yt-dlp")
+    ).strip().lstrip("v")
+    latest_deno = (
+        args.deno_version or fetch_latest_stable("denoland/deno")
+    ).strip().lstrip("v")
     if args.check:
-        return check(latest, args.force)
-    return apply(latest)
+        return check(latest, latest_deno, args.force)
+    return apply(latest, latest_deno)
 
 
 if __name__ == "__main__":

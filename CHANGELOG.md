@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.3
+
+- Download and verify yt-dlp and, when needed, Deno on first use; store tools
+  outside the plugin directory and check for verified updates weekly.
+- Fall back to an installed yt-dlp if managed setup is unavailable.
+
 ## 1.0.2
 
 - Speed up YouTube resolution by skipping DASH and translated-subtitle
