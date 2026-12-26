@@ -29,8 +29,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +60,56 @@ def validate_hash(value):
     if not re.fullmatch(r"[a-fA-F0-9]{64}", value):
         raise ValueError("invalid SHA-256 checksum")
     return value.lower()
+
+
+def verify_ytdlp_checksums(tag):
+    validate_version(tag)
+    base = "https://github.com/yt-dlp/yt-dlp/releases/download/%s" % tag
+    urls = {
+        "sums": base + "/SHA2-256SUMS",
+        "signature": base + "/SHA2-256SUMS.sig",
+        "key": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/public.key",
+    }
+    contents = {}
+    for name, url in urls.items():
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "langplayer-plugin-yt-auto-release"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            contents[name] = response.read()
+    gpg = shutil.which("gpg")
+    if not gpg:
+        raise RuntimeError("GPG is required to verify yt-dlp release checksums")
+    with tempfile.TemporaryDirectory() as home:
+        os.chmod(home, 0o700)
+        paths = {
+            name: os.path.join(home, name)
+            for name in ("sums", "signature", "key")
+        }
+        for name, path in paths.items():
+            with open(path, "wb") as fh:
+                fh.write(contents[name])
+        subprocess.run(
+            [gpg, "--batch", "--homedir", home, "--import", paths["key"]],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            [
+                gpg,
+                "--batch",
+                "--homedir",
+                home,
+                "--verify",
+                paths["signature"],
+                paths["sums"],
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    return contents["sums"].decode("utf-8", "replace")
 
 
 def read_tested_version():
@@ -109,13 +161,7 @@ def update_pins(yt_dlp_version, deno_version):
     if parse_version(yt_dlp_version) < parse_version(ytdlp["version"]):
         yt_dlp_version = ytdlp["version"]
     ytdlp_tag = yt_dlp_version
-    ytdlp_sums_url = (
-        "https://github.com/yt-dlp/yt-dlp/releases/download/%s/SHA2-256SUMS"
-        % ytdlp_tag
-    )
-    request = urllib.request.Request(ytdlp_sums_url, headers={"User-Agent": "langplayer-plugin-yt-auto-release"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        sums = response.read().decode("utf-8", "replace")
+    sums = verify_ytdlp_checksums(ytdlp_tag)
     ytdlp_hashes = {}
     for line in sums.splitlines():
         fields = line.strip().split()

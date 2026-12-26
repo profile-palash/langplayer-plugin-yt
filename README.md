@@ -17,9 +17,11 @@ setup fails, the plugin falls back to an installed yt-dlp copy.
 
 ## Managed tools
 
-The plugin checks for verified updates in the background about once a
-week. Failed checks are retried the next day; the current executable is
-kept if an update fails. Downloads come only from the official
+During a resolve, the plugin checks for verified updates inline about
+once a week, with a short time budget and no background process. Failed
+checks are retried the next day; incomplete downloads can resume on retry,
+and the current executable is kept if an update cannot finish. Downloads
+come only from the official
 `github.com/yt-dlp/yt-dlp` and `github.com/denoland/deno` HTTPS releases,
 and updates are checked against both GitHub release metadata and the
 official release checksum files.
@@ -57,6 +59,16 @@ and install it from LangPlayer's plugin settings. The zip contains the
 manifest, plugin code, tool version/checksum pins, and this README;
 platform executables are downloaded only when needed.
 
+The desktop currently extracts plugin packages but does not execute an
+install hook. To prepare tools immediately after installing or updating
+this source plugin, the desktop should run its `main.py` entry with
+`{"action":"setup"}` on stdin after a successful package install/update,
+using a setup timeout of up to five minutes and an indeterminate progress
+status such as **“Setting up YouTube…”**. Setup failure should be
+non-fatal; first playback retries setup and reports a plain connection
+error if it cannot complete. This requires a desktop-side change and is
+not implemented in this plugin repository.
+
 ## Plugin updates
 
 LangPlayer checks
@@ -74,6 +86,12 @@ it the same way as above.
   executable; updates must match both the GitHub API digest and release
   checksum file. Deno archives are checksum-verified before extracting
   only the expected runtime member. No other remote code is fetched.
+- **Signature-checked pins.** Release automation verifies yt-dlp's
+  `SHA2-256SUMS.sig` with the official repository `public.key` before
+  refreshing asset pins. The plugin's Python standard library does not
+  perform GPG verification; in-plugin updates rely on HTTPS, GitHub's
+  release API digest, and a cross-check against the upstream checksum
+  file.
 - **Separate per-user storage.** Managed tools live outside the plugin
   folder in app data, so plugin replacement does not erase them and the
   binaries are not packaged with LangPlayer.

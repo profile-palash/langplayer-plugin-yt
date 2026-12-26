@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import inspect
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -44,6 +45,11 @@ MISSING_MESSAGE = (
 spec = importlib.util.spec_from_file_location("plugin_main", PLUGIN)
 plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
+release_spec = importlib.util.spec_from_file_location(
+    "auto_release", os.path.join(ROOT, "auto_release.py")
+)
+auto_release = importlib.util.module_from_spec(release_spec)
+release_spec.loader.exec_module(auto_release)
 
 # A trimmed-down yt-dlp -J answer: three video heights, three audio
 # languages, and subtitles.
@@ -498,7 +504,7 @@ def test_managed_tools():
         raise AssertionError("armv7l executable archive mapping is incorrect")
 
     with tempfile.TemporaryDirectory() as tmp:
-        def fake_download(_url, destination):
+        def fake_download(_url, destination, **_kwargs):
             partial = destination + ".part"
             with open(partial, "wb") as fh:
                 fh.write(b"not the pinned tool")
@@ -543,12 +549,45 @@ def test_managed_tools():
             requests.append((request, timeout))
             return RangeResponse()
         with mock.patch.object(plugin.urllib.request, "urlopen", fake_urlopen):
-            plugin._download("https://github.com/example/repo/releases/file", resume_path)
+            plugin._download(
+                "https://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+                resume_path,
+            )
         with open(resume_path + ".part", "rb") as fh:
             if fh.read() != b"prefix-suffix":
                 raise AssertionError("partial download was not resumed")
         if requests[0][0].get_header("Range") != "bytes=6-":
             raise AssertionError("resume request omitted the HTTP Range header")
+        for untrusted in (
+            "http://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+            "https://github.com/example/repo/releases/download/test/asset",
+            "https://github.com/yt-dlp/yt-dlp/releases/download/test/../asset",
+        ):
+            try:
+                plugin._download(untrusted, resume_path)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("non-official tool URL was accepted: %s" % untrusted)
+
+        class InterruptedResponse(RangeResponse):
+            def read(self, _size):
+                raise TimeoutError("simulated network timeout")
+
+        with mock.patch.object(
+            plugin.urllib.request,
+            "urlopen",
+            lambda *_args, **_kwargs: InterruptedResponse(),
+        ):
+            try:
+                plugin._download(
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/test/asset",
+                    resume_path,
+                )
+            except TimeoutError:
+                pass
+        if not os.path.exists(resume_path + ".part"):
+            raise AssertionError("interrupted update did not preserve its partial")
 
         malicious = os.path.join(tmp, "malicious.zip")
         with zipfile.ZipFile(malicious, "w") as archive:
@@ -601,31 +640,208 @@ def test_managed_tools():
 
         data_dir = os.path.join(tmp, "state")
         os.makedirs(data_dir)
-        state = {"last_check": time.time(), "versions": {}}
+        state = {
+            "last_check": time.time(),
+            "versions": {"yt-dlp": "2026.12.12", "deno": "2.9.10"},
+        }
         plugin._write_state(data_dir, state)
-        with mock.patch.object(plugin.subprocess, "Popen") as popen:
-            plugin._start_background_update(data_dir, "asset", None)
-            if popen.called:
-                raise AssertionError("weekly update launched before due date")
-            state["last_check"] = time.time() - plugin.WEEK - 10
-            plugin._write_state(data_dir, state)
-            plugin._start_background_update(data_dir, "asset", None)
-            if not popen.called:
-                raise AssertionError("weekly update did not launch when due")
-        with mock.patch.object(plugin, "_api_release", side_effect=OSError("offline")):
-            plugin._update_tools(data_dir, "asset", None)
+        with mock.patch.object(plugin, "_api_release") as api:
+            plugin._check_updates(data_dir, "yt-dlp_linux", None)
+            if api.called:
+                raise AssertionError("weekly release check ran before it was due")
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.12", "assets": []},
+            {"tag_name": "v2.9.9", "assets": []},
+        ]
+        with mock.patch.object(plugin, "_api_release", side_effect=releases) as api:
+            with mock.patch.object(plugin, "_update_asset") as update:
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                if update.called:
+                    raise AssertionError("update attempted a same-version or downgrade")
+                if any(call.kwargs.get("timeout", 99) > 4 for call in api.call_args_list):
+                    raise AssertionError("inline release request timeout was not short")
+
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.13", "assets": []},
+            {"tag_name": "v2.9.11", "assets": []},
+        ]
+        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+            with mock.patch.object(plugin, "_update_asset") as update:
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                if update.call_count != 2:
+                    raise AssertionError("newer verified releases were not updated inline")
+        state = plugin._read_state(data_dir)
+        if state["versions"] != {"yt-dlp": "2026.12.13", "deno": "2.9.11"}:
+            raise AssertionError("successful inline updates did not record new versions")
+        state["last_check"] = time.time() - plugin.WEEK - 1
+        state["versions"] = {"yt-dlp": "2026.12.12", "deno": "2.9.10"}
+        plugin._write_state(data_dir, state)
+        releases = [
+            {"tag_name": "2026.12.13", "assets": []},
+            {"tag_name": "v2.9.11", "assets": []},
+        ]
+        update_calls = []
+        def timeout_update(tool, asset, _target, _release, deadline):
+            update_calls.append((tool, asset, deadline))
+            raise TimeoutError("simulated time budget exhausted")
+        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+            with mock.patch.object(plugin, "_update_asset", side_effect=timeout_update):
+                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
         retry_state = plugin._read_state(data_dir)
-        if retry_state.get("retry_after", 0) <= time.time():
-            raise AssertionError("failed update did not defer next check until tomorrow")
-        with mock.patch.object(plugin.subprocess, "Popen") as popen:
-            plugin._start_background_update(data_dir, "asset", None)
-            if popen.called:
-                raise AssertionError("failed update retried before its daily delay")
-            retry_state["retry_after"] = time.time() - 1
-            plugin._write_state(data_dir, retry_state)
-            plugin._start_background_update(data_dir, "asset", None)
-            if not popen.called:
-                raise AssertionError("failed update did not retry after its daily delay")
+        if len(update_calls) != 2 or retry_state.get("retry_after", 0) <= time.time():
+            raise AssertionError("failed inline update was not throttled daily")
+        if retry_state["versions"] != state["versions"]:
+            raise AssertionError("failed update changed recorded tool versions")
+        with mock.patch.object(plugin, "_api_release") as api:
+            plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+            if api.called:
+                raise AssertionError("failed inline update was retried before one day")
+        release = {
+            "tag_name": "2026.12.13",
+            "assets": [{"name": "yt-dlp_linux", "digest": "sha256:" + "a" * 64}],
+        }
+        with mock.patch.object(plugin, "_release_checksum", return_value="b" * 64):
+            with mock.patch.object(plugin, "_download") as download:
+                try:
+                    plugin._update_asset(
+                        "yt-dlp",
+                        "yt-dlp_linux",
+                        os.path.join(data_dir, "yt-dlp"),
+                        release,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("API and release checksum mismatch was accepted")
+                if download.called:
+                    raise AssertionError("mismatched release was downloaded")
+        source = inspect.getsource(plugin)
+        if any(token in source for token in ("Popen", "start_new_session", "DETACHED_PROCESS", "--update-tools")):
+            raise AssertionError("plugin contains a background updater process")
+
+        setup_data = os.path.join(tmp, "setup-data")
+        installed = []
+
+        def fake_install(tool, asset, directory, _pins, *_args, **_kwargs):
+            name = "deno" if tool == "deno" else "yt-dlp"
+            path = os.path.join(directory, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+            installed.append((tool, asset))
+            return path
+
+        with mock.patch.dict(
+            os.environ, {"LANGPLAYER_YT_PLUGIN_DATA": setup_data}, clear=True
+        ):
+            with mock.patch.object(
+                plugin,
+                "detected_platform_assets",
+                return_value=("yt-dlp_linux", "deno-x86_64-unknown-linux-gnu.zip"),
+            ):
+                with mock.patch.object(plugin, "_pinned_install", side_effect=fake_install):
+                    with mock.patch.object(plugin, "_check_updates", return_value=True):
+                        first_setup = plugin._ensure_managed_tools(True, setup_budget=270)
+                        second_setup = plugin._ensure_managed_tools(True, setup_budget=270)
+        if len(installed) != 2 or first_setup != second_setup:
+            raise AssertionError("managed setup was not idempotent")
+
+        setup_output = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"LANGPLAYER_YT_PLUGIN_DATA": setup_data}, clear=True
+        ):
+            with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                with mock.patch.object(
+                    plugin,
+                    "_ensure_managed_tools",
+                    return_value=(first_setup[0], first_setup[1]),
+                ) as setup:
+                    with contextlib.redirect_stdout(setup_output):
+                        plugin.setup_tools()
+        setup_answer = json.loads(setup_output.getvalue())
+        if (
+            setup_answer.get("ok") is not True
+            or setup_answer.get("ytDlpVersion") != "2026.12.12"
+            or setup_answer.get("jsRuntimeVersion") != "2.9.10"
+            or setup.call_args.kwargs.get("setup_budget") != 270
+        ):
+            raise AssertionError("setup action did not return managed tool versions")
+
+        action_output = io.StringIO()
+        with mock.patch.object(plugin.sys, "stdin", io.StringIO('{"action":"setup"}')):
+            with mock.patch.object(
+                plugin,
+                "setup_tools",
+                side_effect=lambda: (plugin.emit({"ok": True}) or 0),
+            ) as setup_action:
+                with contextlib.redirect_stdout(action_output):
+                    plugin.main()
+        if (
+            setup_action.call_count != 1
+            or json.loads(action_output.getvalue()) != {"ok": True}
+        ):
+            raise AssertionError("stdin setup action was not dispatched")
+
+        error_output = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(plugin, "find_js_runtime", return_value=None):
+                with mock.patch.object(plugin, "_ensure_managed_tools", return_value=(None, None)):
+                    with mock.patch.object(plugin, "find_ytdlp", return_value=None):
+                        with contextlib.redirect_stdout(error_output):
+                            plugin.setup_tools()
+        if json.loads(error_output.getvalue()).get("message") != MISSING_MESSAGE:
+            raise AssertionError("setup failure did not return the plain setup message")
+
+        release_response = b"official checksum contents"
+        class BytesResponse:
+            def __init__(self, payload):
+                self.payload = payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                pass
+            def read(self):
+                return self.payload
+
+        urls = []
+        def fake_release_open(request, timeout):
+            urls.append(request.full_url)
+            if request.full_url.endswith("public.key"):
+                return BytesResponse(b"official signing key")
+            if request.full_url.endswith(".sig"):
+                return BytesResponse(b"signature")
+            return BytesResponse(release_response)
+
+        with mock.patch.object(auto_release.shutil, "which", return_value="/usr/bin/gpg"):
+            with mock.patch.object(auto_release.urllib.request, "urlopen", side_effect=fake_release_open):
+                with mock.patch.object(auto_release.subprocess, "run") as gpg:
+                    verified = auto_release.verify_ytdlp_checksums("2026.12.12")
+        if (
+            verified != release_response.decode()
+            or not urls[0].endswith("/SHA2-256SUMS")
+            or not urls[1].endswith("/SHA2-256SUMS.sig")
+            or not urls[2].endswith("/public.key")
+            or len(gpg.call_args_list) != 2
+            or gpg.call_args_list[1].args[0][-3] != "--verify"
+        ):
+            raise AssertionError("CI checksum signature verification was not performed")
+        with mock.patch.object(auto_release.shutil, "which", return_value="/usr/bin/gpg"):
+            with mock.patch.object(auto_release.urllib.request, "urlopen", side_effect=fake_release_open):
+                with mock.patch.object(
+                    auto_release.subprocess,
+                    "run",
+                    side_effect=[mock.Mock(), subprocess.CalledProcessError(1, "gpg")],
+                ):
+                    try:
+                        auto_release.verify_ytdlp_checksums("2026.12.12")
+                    except subprocess.CalledProcessError:
+                        pass
+                    else:
+                        raise AssertionError("invalid yt-dlp checksum signature was accepted")
 
         fixture = os.path.join(tmp, "fixture-yt-dlp")
         with open(fixture, "w", encoding="utf-8") as fh:
@@ -664,7 +880,7 @@ def test_managed_tools():
             if (
                 calls[-1][0] != fixture
                 or setup.call_args.args != (True,)
-                or setup.call_args.kwargs != {"manage_ytdlp": False}
+                or setup.call_args.kwargs.get("manage_ytdlp") is not False
             ):
                 raise AssertionError("yt-dlp override prevented managed JavaScript runtime setup")
         with mock.patch.dict(os.environ, {}, clear=True):

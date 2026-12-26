@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -46,6 +48,9 @@ LOCK_NAME = ".tools.lock"
 WEEK = 7 * 24 * 60 * 60
 RETRY = 24 * 60 * 60
 LOCK_STALE = 10 * 60
+UPDATE_BUDGET = 18
+RESOLVE_SETUP_BUDGET = 45
+SETUP_BUDGET = 270
 USER_AGENT = "LangPlayer-YouTube-Plugin"
 OFFICIAL_REPOSITORIES = {
     "yt-dlp": "yt-dlp/yt-dlp",
@@ -161,6 +166,13 @@ def _read_state(data_dir):
         return {}
 
 
+def _state_time(state, name):
+    try:
+        return float(state.get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _write_state(data_dir, state):
     temporary = _state_path(data_dir) + ".tmp.%d" % os.getpid()
     with open(temporary, "w", encoding="utf-8") as fh:
@@ -176,8 +188,22 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _download(url, destination):
-    if not url.startswith("https://github.com/"):
+def _download(url, destination, deadline=None, max_duration=45):
+    parsed = urlsplit(url)
+    path_parts = parsed.path.split("/")
+    repo_path = "/" + "/".join(path_parts[1:3]) + "/"
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != "github.com"
+        or repo_path not in ("/yt-dlp/yt-dlp/", "/denoland/deno/")
+        or path_parts[3:5] != ["releases", "download"]
+        or len(path_parts) != 7
+        or not path_parts[5]
+        or not path_parts[6]
+        or path_parts[6] in (".", "..")
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("tool downloads must use official GitHub HTTPS URLs")
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     partial = destination + ".part"
@@ -187,16 +213,30 @@ def _download(url, destination):
         headers["Range"] = "bytes=%d-" % offset
     request = urllib.request.Request(url, headers=headers)
     started = time.monotonic()
-    with urllib.request.urlopen(request, timeout=15) as response:
+    remaining = deadline - started if deadline is not None else max_duration
+    if remaining <= 0:
+        raise TimeoutError("tool download exceeded its time budget")
+    connection_timeout = 15 if deadline is None else 2
+    with urllib.request.urlopen(
+        request, timeout=max(1, min(connection_timeout, remaining))
+    ) as response:
         append = offset > 0 and getattr(response, "status", None) == 206
         with open(partial, "ab" if append else "wb") as fh:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
-                if time.monotonic() - started > 45:
+                if (
+                    time.monotonic() - started > max_duration
+                    or (deadline is not None and time.monotonic() > deadline)
+                ):
                     raise TimeoutError("tool download exceeded setup budget")
                 fh.write(chunk)
+    if (
+        time.monotonic() - started > max_duration
+        or (deadline is not None and time.monotonic() > deadline)
+    ):
+        raise TimeoutError("tool download exceeded setup budget")
     return partial
 
 
@@ -257,7 +297,7 @@ def _replace_binary(partial, target):
             raise
 
 
-def _extract_deno(archive_path, destination, windows=False):
+def _extract_deno(archive_path, destination, windows=False, deadline=None):
     expected = "deno.exe" if windows else "deno"
     partial = destination + ".part"
     try:
@@ -274,6 +314,8 @@ def _extract_deno(archive_path, destination, windows=False):
                 raise ValueError("runtime archive has no safe executable member")
             with archive.open(candidates[0]) as source, open(partial, "wb") as target:
                 shutil.copyfileobj(source, target, 1024 * 1024)
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("tool setup exceeded its time budget")
         if not windows:
             os.chmod(partial, 0o755)
         _replace_binary(partial, destination)
@@ -285,7 +327,7 @@ def _extract_deno(archive_path, destination, windows=False):
         raise
 
 
-def _extract_ytdlp(archive_path, asset, destination):
+def _extract_ytdlp(archive_path, asset, destination, deadline=None):
     expected = asset[:-4]
     partial = destination + ".part"
     try:
@@ -302,6 +344,8 @@ def _extract_ytdlp(archive_path, asset, destination):
                 raise ValueError("yt-dlp archive has no safe executable member")
             with archive.open(candidates[0]) as source, open(partial, "wb") as target:
                 shutil.copyfileobj(source, target, 1024 * 1024)
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("tool setup exceeded its time budget")
         if os.name != "nt":
             os.chmod(partial, 0o755)
         _replace_binary(partial, destination)
@@ -313,7 +357,7 @@ def _extract_ytdlp(archive_path, asset, destination):
         raise
 
 
-def _pinned_install(tool, asset, data_dir, pins):
+def _pinned_install(tool, asset, data_dir, pins, deadline=None, max_duration=45):
     record = pins[tool]
     if record.get("repository") != OFFICIAL_REPOSITORIES[tool]:
         raise ValueError("tool repository is not an official source")
@@ -331,14 +375,18 @@ def _pinned_install(tool, asset, data_dir, pins):
     )
     zipped = asset.endswith(".zip")
     download_target = target + ".download" if tool == "deno" or zipped else target
-    partial = _download(url, download_target)
+    partial = _download(
+        url, download_target, deadline=deadline, max_duration=max_duration
+    )
     try:
         _verify_download(partial, expected_hash)
         if tool == "deno":
-            _extract_deno(partial, target, filename.endswith(".exe"))
+            _extract_deno(
+                partial, target, filename.endswith(".exe"), deadline
+            )
             os.remove(partial)
         elif zipped:
-            _extract_ytdlp(partial, asset, target)
+            _extract_ytdlp(partial, asset, target, deadline)
             os.remove(partial)
         else:
             if os.name != "nt":
@@ -353,19 +401,26 @@ def _pinned_install(tool, asset, data_dir, pins):
     return target
 
 
-def _api_release(repository):
+def _api_release(repository, timeout=15):
     request = urllib.request.Request(
         "https://api.github.com/repos/%s/releases/latest" % repository,
         headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
     )
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         release = json.load(response)
     if release.get("draft") or release.get("prerelease"):
         raise ValueError("latest release is not stable")
     return release
 
 
-def _release_checksum(repository, tag, asset, tool):
+def _release_checksum(repository, tag, asset, tool, deadline=None):
+    if (
+        tool not in OFFICIAL_REPOSITORIES
+        or repository != OFFICIAL_REPOSITORIES[tool]
+        or not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+)+", tag)
+        or "/" in asset
+    ):
+        raise ValueError("invalid official release reference")
     if tool == "yt-dlp":
         checksum_asset = "SHA2-256SUMS"
     else:
@@ -376,7 +431,10 @@ def _release_checksum(repository, tag, asset, tool):
         checksum_asset,
     )
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=15) as response:
+    timeout = 15
+    if deadline is not None:
+        timeout = max(1, min(2, deadline - time.monotonic()))
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         text = response.read().decode("utf-8", "replace")
     for line in text.splitlines():
         fields = line.strip().split()
@@ -395,9 +453,13 @@ def _release_checksum(repository, tag, asset, tool):
     raise ValueError("release checksum does not contain selected asset")
 
 
-def _update_asset(tool, asset, target, release):
-    repository = "yt-dlp/yt-dlp" if tool == "yt-dlp" else "denoland/deno"
+def _update_asset(tool, asset, target, release, deadline=None):
+    repository = OFFICIAL_REPOSITORIES.get(tool)
+    if not repository:
+        raise ValueError("unknown managed tool")
     tag = release["tag_name"]
+    if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+)+", tag):
+        raise ValueError("invalid official release tag")
     api_assets = {item["name"]: item for item in release.get("assets", [])}
     api_asset = api_assets.get(asset)
     if not api_asset:
@@ -406,7 +468,9 @@ def _update_asset(tool, asset, target, release):
     if not api_digest.startswith("sha256:"):
         raise ValueError("release API has no SHA-256 digest")
     expected_api_hash = api_digest.split(":", 1)[1]
-    expected_file_hash = _release_checksum(repository, tag, asset, tool)
+    if not re.fullmatch(r"[a-f0-9]{64}", expected_api_hash):
+        raise ValueError("release API digest is malformed")
+    expected_file_hash = _release_checksum(repository, tag, asset, tool, deadline)
     if expected_api_hash != expected_file_hash:
         raise ValueError("release API and checksum file disagree")
     url = "https://github.com/%s/releases/download/%s/%s" % (
@@ -414,50 +478,77 @@ def _update_asset(tool, asset, target, release):
         tag,
         asset,
     )
-    partial = _download(url, target + ".download" if tool == "deno" else target)
-    try:
-        _verify_download(partial, expected_api_hash)
-        if tool == "deno":
-            _extract_deno(
-                partial, target, asset.endswith("windows-msvc.zip")
-            )
-            os.remove(partial)
-        elif asset.endswith(".zip"):
-            _extract_ytdlp(partial, asset, target)
-            os.remove(partial)
-        else:
-            if os.name != "nt":
-                os.chmod(partial, 0o755)
-            _replace_binary(partial, target)
-    except Exception:
-        try:
-            os.remove(partial)
-        except OSError:
-            pass
-        raise
+    partial = _download(
+        url,
+        target + ".download" if tool == "deno" or asset.endswith(".zip") else target,
+        deadline=deadline,
+        max_duration=UPDATE_BUDGET,
+    )
+    _verify_download(partial, expected_api_hash)
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutError("tool update exceeded its time budget")
+    if tool == "deno":
+        _extract_deno(
+            partial, target, asset.endswith("windows-msvc.zip"), deadline
+        )
+        os.remove(partial)
+    elif asset.endswith(".zip"):
+        _extract_ytdlp(partial, asset, target, deadline)
+        os.remove(partial)
+    else:
+        if os.name != "nt":
+            os.chmod(partial, 0o755)
+        _replace_binary(partial, target)
 
 
-def _update_tools(data_dir, ytdlp_asset, deno_asset):
+def _version_key(version):
+    if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+)+", version):
+        raise ValueError("invalid tool version")
+    return tuple(int(part) for part in version.lstrip("v").split("."))
+
+
+def _check_updates(data_dir, ytdlp_asset, deno_asset, budget=UPDATE_BUDGET):
+    """Check and apply available verified updates inline within a fixed budget."""
     state = _read_state(data_dir)
-    failed = False
+    now = time.time()
+    retry_after = _state_time(state, "retry_after")
+    if retry_after > now or now - _state_time(state, "last_check") < WEEK:
+        return True
+    deadline = time.monotonic() + budget
     try:
         with _tool_lock(data_dir):
+            state = _read_state(data_dir)
+            now = time.time()
+            retry_after = _state_time(state, "retry_after")
+            if retry_after > now or now - _state_time(state, "last_check") < WEEK:
+                return True
+            failed = False
             for tool, asset in (("yt-dlp", ytdlp_asset), ("deno", deno_asset)):
                 if not asset:
                     continue
+                if time.monotonic() >= deadline:
+                    failed = True
+                    break
                 target = os.path.join(
                     data_dir, ("yt-dlp.exe" if asset.endswith(".exe") else "yt-dlp")
                     if tool == "yt-dlp"
-                    else ("deno.exe" if asset.endswith("windows-msvc.zip") else "deno")
+                    else (
+                        "deno.exe"
+                        if asset.endswith("windows-msvc.zip")
+                        else "deno"
+                    )
                 )
                 try:
-                    release = _api_release(
-                        "yt-dlp/yt-dlp" if tool == "yt-dlp" else "denoland/deno"
-                    )
+                    repository = OFFICIAL_REPOSITORIES[tool]
+                    timeout = max(1, min(2, deadline - time.monotonic()))
+                    release = _api_release(repository, timeout=timeout)
                     version = release["tag_name"].lstrip("v")
-                    if version != state.get("versions", {}).get(tool):
-                        _update_asset(tool, asset, target, release)
-                    state.setdefault("versions", {})[tool] = version
+                    current = state.get("versions", {}).get(
+                        tool, _read_pins()[tool]["version"]
+                    )
+                    if _version_key(version) > _version_key(current):
+                        _update_asset(tool, asset, target, release, deadline)
+                        state.setdefault("versions", {})[tool] = version
                 except Exception:
                     failed = True
             state["last_check"] = time.time()
@@ -466,50 +557,9 @@ def _update_tools(data_dir, ytdlp_asset, deno_asset):
             else:
                 state.pop("retry_after", None)
             _write_state(data_dir, state)
-    except RuntimeError:
-        return False
-    return True
-
-
-def _start_background_update(data_dir, ytdlp_asset, deno_asset):
-    try:
-        with _tool_lock(data_dir):
-            state = _read_state(data_dir)
-            now = time.time()
-            elapsed = now - float(state.get("last_check") or 0)
-            retry_after = float(state.get("retry_after") or 0)
-            if retry_after > now or (retry_after == 0 and elapsed < WEEK):
-                return
-            state["last_check"] = now
-            state.pop("retry_after", None)
-            _write_state(data_dir, state)
     except (OSError, RuntimeError):
-        return
-    command = [
-        sys.executable,
-        os.path.abspath(__file__),
-        "--update-tools",
-        ytdlp_asset or "",
-        deno_asset or "",
-    ]
-    options = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        options["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-    else:
-        options["start_new_session"] = True
-    try:
-        subprocess.Popen(command, **options)
-    except OSError:
-        state["retry_after"] = now + RETRY
-        try:
-            _write_state(data_dir, state)
-        except OSError:
-            pass
+        return False
+    return not failed
 
 
 def _cleanup_old_binaries(data_dir):
@@ -520,13 +570,16 @@ def _cleanup_old_binaries(data_dir):
             pass
 
 
-def _ensure_managed_tools(want_deno, manage_ytdlp=True):
+def _ensure_managed_tools(
+    want_deno, manage_ytdlp=True, setup_budget=RESOLVE_SETUP_BUDGET
+):
     ytdlp_asset, deno_asset = detected_platform_assets()
     if not ytdlp_asset:
         return None, None
     ytdlp_asset = _official_asset_name(ytdlp_asset)
     data_dir = plugin_data_dir()
     pins = _read_pins()
+    install_deadline = time.monotonic() + setup_budget
     if not manage_ytdlp:
         if not want_deno or not deno_asset:
             return None, None
@@ -534,14 +587,21 @@ def _ensure_managed_tools(want_deno, manage_ytdlp=True):
         deno_path = os.path.join(data_dir, deno_name)
         _cleanup_old_binaries(data_dir)
         if _is_executable(deno_path):
-            _start_background_update(data_dir, None, deno_asset)
+            _check_updates(data_dir, None, deno_asset)
             return None, deno_path
         state = _read_state(data_dir)
-        if float(state.get("deno_retry_after") or 0) > time.time():
+        if _state_time(state, "deno_retry_after") > time.time():
             return None, None
         try:
             with _tool_lock(data_dir):
-                _pinned_install("deno", deno_asset, data_dir, pins)
+                _pinned_install(
+                    "deno",
+                    deno_asset,
+                    data_dir,
+                    pins,
+                    deadline=install_deadline,
+                    max_duration=setup_budget,
+                )
             state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
             state.pop("deno_retry_after", None)
             state["last_check"] = time.time()
@@ -564,10 +624,17 @@ def _ensure_managed_tools(want_deno, manage_ytdlp=True):
     if existing_ytdlp:
         if want_deno and not existing_deno and deno_asset:
             state = _read_state(data_dir)
-            if float(state.get("deno_retry_after") or 0) <= time.time():
+            if _state_time(state, "deno_retry_after") <= time.time():
                 try:
                     with _tool_lock(data_dir):
-                        _pinned_install("deno", deno_asset, data_dir, pins)
+                        _pinned_install(
+                            "deno",
+                            deno_asset,
+                            data_dir,
+                            pins,
+                            deadline=install_deadline,
+                            max_duration=setup_budget,
+                        )
                     existing_deno = _is_executable(deno_path)
                     if existing_deno:
                         state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
@@ -581,20 +648,35 @@ def _ensure_managed_tools(want_deno, manage_ytdlp=True):
                         _write_state(data_dir, state)
                     except OSError:
                         pass
-        try:
-            _start_background_update(
-                data_dir, ytdlp_asset, deno_asset if existing_deno else None
-            )
-        except OSError:
-            pass
+        _check_updates(data_dir, ytdlp_asset, deno_asset if existing_deno else None)
         return ytdlp_path, deno_path if existing_deno else None
     try:
         with _tool_lock(data_dir):
             tasks = {}
             with ThreadPoolExecutor(max_workers=2) as executor:
-                tasks[executor.submit(_pinned_install, "yt-dlp", ytdlp_asset, data_dir, pins)] = "yt-dlp"
+                tasks[
+                    executor.submit(
+                        _pinned_install,
+                        "yt-dlp",
+                        ytdlp_asset,
+                        data_dir,
+                        pins,
+                        install_deadline,
+                        setup_budget,
+                    )
+                ] = "yt-dlp"
                 if want_deno and deno_asset and not existing_deno:
-                    tasks[executor.submit(_pinned_install, "deno", deno_asset, data_dir, pins)] = "deno"
+                    tasks[
+                        executor.submit(
+                            _pinned_install,
+                            "deno",
+                            deno_asset,
+                            data_dir,
+                            pins,
+                            install_deadline,
+                            setup_budget,
+                        )
+                    ] = "deno"
                 results = {}
                 for future, name in tasks.items():
                     try:
@@ -1199,16 +1281,58 @@ def resolve(url, quality_height):
     return 0
 
 
+def setup_tools():
+    ytdlp_override = bool(os.environ.get("LANGPLAYER_YTDLP_PATH", "").strip())
+    js_override = bool(os.environ.get("LANGPLAYER_JS_RUNTIME_PATH", "").strip())
+    user_runtime = find_js_runtime()
+    if ytdlp_override:
+        ytdlp = find_ytdlp()
+        deno_path = None
+        if ytdlp and not js_override and not user_runtime:
+            try:
+                _, deno_path = _ensure_managed_tools(
+                    True,
+                    manage_ytdlp=False,
+                    setup_budget=SETUP_BUDGET,
+                )
+            except Exception:
+                deno_path = None
+    else:
+        try:
+            ytdlp, deno_path = _ensure_managed_tools(
+                not js_override and not user_runtime,
+                setup_budget=SETUP_BUDGET,
+            )
+        except Exception:
+            ytdlp, deno_path = None, None
+        if not ytdlp:
+            ytdlp = find_ytdlp()
+    if not ytdlp:
+        return fail(MISSING_MESSAGE)
+
+    state = _read_state(plugin_data_dir())
+    versions = state.get("versions", {})
+    if ytdlp_override:
+        ytdlp_version = "user-installed"
+    else:
+        ytdlp_version = versions.get("yt-dlp", "user-installed")
+    if user_runtime:
+        runtime_version = user_runtime[0] + " (user-installed)"
+    elif deno_path:
+        runtime_version = versions.get("deno", "managed")
+    else:
+        runtime_version = None
+    emit(
+        {
+            "ok": True,
+            "ytDlpVersion": ytdlp_version,
+            "jsRuntimeVersion": runtime_version,
+        }
+    )
+    return 0
+
+
 def main():
-    if len(sys.argv) >= 2 and sys.argv[1] == "--update-tools":
-        if len(sys.argv) != 4:
-            return 2
-        _update_tools(
-            plugin_data_dir(),
-            sys.argv[2] or None,
-            sys.argv[3] or None,
-        )
-        return 0
     try:
         request = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -1217,6 +1341,8 @@ def main():
         return fail("Invalid request.")
 
     action = request.get("action")
+    if action == "setup":
+        return setup_tools()
     if action != "resolve":
         return fail("Unsupported action.")
 
