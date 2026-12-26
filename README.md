@@ -26,6 +26,27 @@ It will never download or install anything for you.
 If yt-dlp is missing, LangPlayer will simply tell you to install it when
 you open a YouTube link.
 
+Recent yt-dlp versions also need a JavaScript runtime for some YouTube
+signature challenges. The plugin automatically uses an installed `deno`,
+`node`, `quickjs`, or `bun` runtime; it never installs one. To select a
+runtime installed outside the usual locations, set
+`LANGPLAYER_JS_RUNTIME_PATH` to `name:/full/path/to/runtime` before starting
+LangPlayer, for example `node:/usr/local/bin/node`.
+
+## Troubleshooting playback
+
+- **Playback is slow to start:** update yt-dlp first. The plugin skips DASH
+  metadata and auto-translated subtitles, and starts with a 720p auto-quality
+  cap; higher qualities remain available in the quality menu.
+- **Playback fails, stalls, or reports missing formats:** update yt-dlp and
+  make sure a supported JavaScript runtime is installed. The plugin tries
+  alternate YouTube player clients when a client has no playable streams.
+- **403 errors or unavailable formats:** YouTube may require a PO token for
+  that client or video. Update yt-dlp and any PO-token provider plugin you
+  have configured; the plugin does not provide or download tokens.
+- **Rate limits or bot checks:** wait and retry, and make sure yt-dlp is
+  current. The plugin does not access browser cookies or sign in.
+
 ## Install the plugin
 
 Download `langplayer-ytdlp-plugin.zip` from the
