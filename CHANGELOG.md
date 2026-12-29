@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.6
+
+- Auto-generated subtitle downloads give up sooner with a clear
+  answer instead of trying a client combination that never carries
+  auto-generated captions: only clients that actually have them are
+  tried, within a shorter total wait.
+
 ## 1.0.5
 
 - Auto-generated subtitles load again: tracks titled

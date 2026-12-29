@@ -1269,22 +1269,31 @@ def _ensure_ytdlp_and_runtime():
     return ytdlp, js_runtime
 
 
+def subtitle_attempts(auto):
+    """(player clients, timeout seconds) per subtitle download attempt.
+
+    Manual tracks: android_vr answers in a few seconds. It has no
+    auto-generated captions at all (verified live twice: exits
+    cleanly, writes nothing; android_vr,web_safari,mweb and mweb/tv
+    likewise carry none), so auto attempts must only use clients
+    that actually carry auto captions: the default clients first
+    (fastest live, about 8s), then web_embedded,visionos,android_vr,
+    then visionos alone. Budgets are sized from those live timings
+    so a failing download reports back instead of leaving the user
+    waiting about 100 seconds with no answer (issue #123).
+    """
+    if auto:
+        return ((None, 30), (ATTEMPTS[1][0], 25), ("visionos", 25))
+    return (("android_vr", 30), (None, 40), (ATTEMPTS[1][0], 35))
+
+
 def fetch_subtitle(url, language, auto):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", language or ""):
         return fail("Those subtitles are not available.")
     ytdlp, js_runtime = _ensure_ytdlp_and_runtime()
     if not ytdlp:
         return fail(MISSING_MESSAGE)
-    # Manual tracks: android_vr answers in a few seconds. It has no
-    # auto-generated captions at all (verified live: exits cleanly,
-    # writes nothing), so for auto tracks it must not burn the first
-    # attempt -- the default clients and web_embedded,visionos,
-    # android_vr are the ones that actually carry auto captions.
-    if auto:
-        attempts = ((None, 40), (ATTEMPTS[1][0], 35), (ATTEMPTS[2][0], 25))
-    else:
-        attempts = (("android_vr", 30), (None, 40), (ATTEMPTS[1][0], 35))
-    for player_clients, timeout in attempts:
+    for player_clients, timeout in subtitle_attempts(auto):
         with tempfile.TemporaryDirectory(prefix="langplayer-subs-") as tmp:
             template = os.path.join(tmp, "subtitle.%(ext)s")
             command = build_subtitle_command(

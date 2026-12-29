@@ -585,6 +585,21 @@ def test_subtitle_download():
         (("en", True), "auto-en"),
     ]:
         raise AssertionError("subtitle merge across attempts wrong: %r" % merged)
+    # Auto attempts only use clients that carry auto-generated
+    # captions, within a bounded total budget (issue #123): the
+    # android_vr,web_safari,mweb combination writes nothing for auto
+    # tracks and must not burn the last attempt.
+    auto_attempts = plugin.subtitle_attempts(True)
+    if [clients for clients, _ in auto_attempts] != [
+        None,
+        "web_embedded,visionos,android_vr",
+        "visionos",
+    ]:
+        raise AssertionError("auto subtitle attempts wrong: %r" % (auto_attempts,))
+    if sum(timeout for _, timeout in auto_attempts) > 80:
+        raise AssertionError("auto subtitle budget too long: %r" % (auto_attempts,))
+    if plugin.subtitle_attempts(False)[0][0] != "android_vr":
+        raise AssertionError("manual subtitle attempts must stay android_vr first")
     print("fixture: subtitle download OK")
 
 
