@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4
+
+- Manual (uploaded) subtitles such as English and Arabic load again:
+  tracks that need browser impersonation are flagged for LangPlayer,
+  and the new `subtitle` action downloads the chosen track through
+  yt-dlp itself instead of LangPlayer fetching a timedtext URL that
+  can return an empty body. Auto-generated tracks can be downloaded
+  the same way as a fallback.
+
 ## 1.0.3
 
 - Download and verify yt-dlp and, when needed, Deno on first use; store tools
