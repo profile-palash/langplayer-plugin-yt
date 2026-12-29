@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.5
+
+- Auto-generated subtitles load again: tracks titled
+  "Auto-generated" are now downloaded by the plugin itself, like
+  manual tracks, instead of LangPlayer fetching their caption
+  segments directly (which can return an empty body on some
+  networks). The plugin also asks the player clients that actually
+  carry auto-generated captions first, and accepts both language
+  spellings (for example en and en-orig). No LangPlayer update is
+  needed; this works with the current app.
+
 ## 1.0.4
 
 - Manual (uploaded) subtitles such as English and Arabic load again:

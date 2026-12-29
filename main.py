@@ -853,13 +853,35 @@ def build_ytdlp_command(ytdlp, url, player_clients=None, js_runtime=None):
     return command
 
 
+def subtitle_languages(language, auto):
+    """Language codes to ask yt-dlp for, best first.
+
+    Auto-generated tracks are listed under different codes by
+    different player clients: the original ASR track may be "en-orig"
+    on one client and plain "en" on another, and asking only for
+    "en-orig" downloads nothing from clients that call it "en"
+    (verified live). Ask for both spellings; fetch_subtitle picks the
+    exact-language file when several arrive.
+    """
+    if not auto:
+        return [language]
+    base = re.split(r"[-_]", language, maxsplit=1)[0]
+    variants = [language]
+    if base != language:
+        variants.append(base)
+    elif "-" not in language and "_" not in language:
+        variants.append(language + "-orig")
+    return variants
+
+
 def build_subtitle_command(ytdlp, url, language, auto, output_template,
                            player_clients=None, js_runtime=None):
     """Download one subtitle track through yt-dlp itself.
 
-    Manual YouTube caption URLs need browser impersonation; fetching
-    them directly from the app can return an empty body even though
-    the track is listed. yt-dlp knows how to download them.
+    YouTube caption URLs (manual timedtext and the HLS segments of
+    auto-generated tracks alike) can return an empty body to a plain
+    app fetch even though the track is listed. yt-dlp knows how to
+    download them.
     """
     command = [
         ytdlp,
@@ -873,7 +895,7 @@ def build_subtitle_command(ytdlp, url, language, auto, output_template,
         "youtube:skip=dash",
         "--write-auto-subs" if auto else "--write-subs",
         "--sub-langs",
-        language,
+        ",".join(subtitle_languages(language, auto)),
         "--sub-format",
         "srt",
         "-o",
@@ -1093,11 +1115,16 @@ def collect_subtitles(info):
                     "url": best["url"],
                     "format": (best.get("ext") or "").lower(),
                     "auto": auto,
-                    # Manual timedtext URLs are marked impersonate by
-                    # yt-dlp: a plain app fetch can get an empty body on
-                    # some networks, so the app asks this plugin to
-                    # download those tracks itself (action "subtitle").
-                    "impersonate": bool(best.get("impersonate")),
+                    # Tracks the app must not fetch directly: manual
+                    # timedtext URLs are marked impersonate by yt-dlp,
+                    # and auto-generated HLS segment URLs are the same
+                    # timedtext endpoints -- a plain app fetch can get
+                    # an empty body on some networks while the track
+                    # is listed. Flagging both makes the app ask this
+                    # plugin to download the track itself (action
+                    # "subtitle"); shipped LangPlayer already honours
+                    # this flag, so no app update is needed.
+                    "impersonate": bool(best.get("impersonate")) or auto,
                 }
             )
     return subtitles
@@ -1200,6 +1227,8 @@ def _merge_subtitles(merged, subtitles):
         key = (sub.get("language"), bool(sub.get("auto")))
         if key not in merged:
             merged[key] = sub
+        elif sub.get("impersonate") and not merged[key].get("impersonate"):
+            merged[key] = dict(merged[key], impersonate=True)
     return merged
 
 
@@ -1246,14 +1275,16 @@ def fetch_subtitle(url, language, auto):
     ytdlp, js_runtime = _ensure_ytdlp_and_runtime()
     if not ytdlp:
         return fail(MISSING_MESSAGE)
-    # android_vr answers manual tracks in a few seconds; the default
-    # clients can spend far longer. Auto-generated tracks may only
-    # exist on the default clients, so they stay as fallbacks.
-    for player_clients, timeout in (
-        ("android_vr", 30),
-        (None, 40),
-        (ATTEMPTS[1][0], 35),
-    ):
+    # Manual tracks: android_vr answers in a few seconds. It has no
+    # auto-generated captions at all (verified live: exits cleanly,
+    # writes nothing), so for auto tracks it must not burn the first
+    # attempt -- the default clients and web_embedded,visionos,
+    # android_vr are the ones that actually carry auto captions.
+    if auto:
+        attempts = ((None, 40), (ATTEMPTS[1][0], 35), (ATTEMPTS[2][0], 25))
+    else:
+        attempts = (("android_vr", 30), (None, 40), (ATTEMPTS[1][0], 35))
+    for player_clients, timeout in attempts:
         with tempfile.TemporaryDirectory(prefix="langplayer-subs-") as tmp:
             template = os.path.join(tmp, "subtitle.%(ext)s")
             command = build_subtitle_command(
