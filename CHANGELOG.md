@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.6
+
+- Auto-generated subtitle downloads give up sooner with a clear
+  answer instead of trying a client combination that never carries
+  auto-generated captions: only clients that actually have them are
+  tried, within a shorter total wait.
+- Dead auto-translated subtitle entries are hidden: YouTube lists
+  about 159 on-demand translated languages (Bangla, Hindi and many
+  more), but refuses most of those downloads outside its own player
+  and does not offer them in its top-level caption list, so they no
+  longer appear as menu choices that never load. Manual subtitles,
+  original auto-generated captions, and translated languages
+  YouTube serves directly through its caption playlist (such as
+  Spanish and Arabic) stay and load directly.
+
 ## 1.0.5
 
 - Auto-generated subtitles load again: tracks titled
