@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -852,6 +853,42 @@ def build_ytdlp_command(ytdlp, url, player_clients=None, js_runtime=None):
     return command
 
 
+def build_subtitle_command(ytdlp, url, language, auto, output_template,
+                           player_clients=None, js_runtime=None):
+    """Download one subtitle track through yt-dlp itself.
+
+    Manual YouTube caption URLs need browser impersonation; fetching
+    them directly from the app can return an empty body even though
+    the track is listed. yt-dlp knows how to download them.
+    """
+    command = [
+        ytdlp,
+        "--skip-download",
+        "--no-playlist",
+        "--socket-timeout",
+        "10",
+        "--extractor-retries",
+        "1",
+        "--extractor-args",
+        "youtube:skip=dash",
+        "--write-auto-subs" if auto else "--write-subs",
+        "--sub-langs",
+        language,
+        "--sub-format",
+        "srt",
+        "-o",
+        output_template,
+    ]
+    if js_runtime:
+        command.extend(["--js-runtimes", "%s:%s" % js_runtime])
+    if player_clients:
+        command.extend(
+            ["--extractor-args", "youtube:player_client=" + player_clients]
+        )
+    command.append(url)
+    return command
+
+
 def _codec(value):
     return (value or "none").lower()
 
@@ -1056,6 +1093,11 @@ def collect_subtitles(info):
                     "url": best["url"],
                     "format": (best.get("ext") or "").lower(),
                     "auto": auto,
+                    # Manual timedtext URLs are marked impersonate by
+                    # yt-dlp: a plain app fetch can get an empty body on
+                    # some networks, so the app asks this plugin to
+                    # download those tracks itself (action "subtitle").
+                    "impersonate": bool(best.get("impersonate")),
                 }
             )
     return subtitles
@@ -1147,11 +1189,26 @@ def _parse_result(proc, quality_height):
     }
 
 
+def _merge_subtitles(merged, subtitles):
+    """Union subtitle tracks across resolve attempts.
+
+    Different player clients list different tracks (one may omit the
+    auto-generated captions another lists). Picking the best streams
+    must not silently drop subtitle choices the user was offered.
+    """
+    for sub in subtitles or []:
+        key = (sub.get("language"), bool(sub.get("auto")))
+        if key not in merged:
+            merged[key] = sub
+    return merged
+
+
 def _result_score(result):
     return (result["_height"], len(result["streams"]), result["_available_height"])
 
 
-def resolve(url, quality_height):
+def _ensure_ytdlp_and_runtime():
+    """(yt-dlp path, js_runtime tuple or None); yt-dlp None if unavailable."""
     override_set = bool(os.environ.get("LANGPLAYER_YTDLP_PATH", "").strip())
     js_override_set = bool(os.environ.get("LANGPLAYER_JS_RUNTIME_PATH", "").strip())
     user_runtime = find_js_runtime()
@@ -1175,16 +1232,80 @@ def resolve(url, quality_height):
         if not ytdlp:
             ytdlp = find_ytdlp()
     if not ytdlp:
-        return fail(MISSING_MESSAGE)
+        return None, None
 
     js_runtime = user_runtime
     if not js_override_set and not js_runtime and deno_path:
         js_runtime = ("deno", deno_path)
+    return ytdlp, js_runtime
+
+
+def fetch_subtitle(url, language, auto):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", language or ""):
+        return fail("Those subtitles are not available.")
+    ytdlp, js_runtime = _ensure_ytdlp_and_runtime()
+    if not ytdlp:
+        return fail(MISSING_MESSAGE)
+    # android_vr answers manual tracks in a few seconds; the default
+    # clients can spend far longer. Auto-generated tracks may only
+    # exist on the default clients, so they stay as fallbacks.
+    for player_clients, timeout in (
+        ("android_vr", 30),
+        (None, 40),
+        (ATTEMPTS[1][0], 35),
+    ):
+        with tempfile.TemporaryDirectory(prefix="langplayer-subs-") as tmp:
+            template = os.path.join(tmp, "subtitle.%(ext)s")
+            command = build_subtitle_command(
+                ytdlp, url, language, auto, template, player_clients, js_runtime
+            )
+            try:
+                proc = subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            candidates = []
+            for name in os.listdir(tmp):
+                path = os.path.join(tmp, name)
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    candidates.append(path)
+            if not candidates:
+                continue
+            path = max(candidates, key=os.path.getsize)
+            if os.path.getsize(path) > 4 * 1024 * 1024:
+                continue
+            with open(path, "rb") as handle:
+                text = handle.read().decode("utf-8", "replace")
+            if "-->" not in text:
+                continue
+            emit(
+                {
+                    "ok": True,
+                    "text": text,
+                    "format": "srt",
+                    "language": language,
+                    "auto": bool(auto),
+                }
+            )
+            return 0
+    return fail("Couldn't load those subtitles.")
+
+
+def resolve(url, quality_height):
+    ytdlp, js_runtime = _ensure_ytdlp_and_runtime()
+    if not ytdlp:
+        return fail(MISSING_MESSAGE)
     best_result = None
     best_probe_good_result = None
     last_probe_bad_result = None
     probe_count = 0
     all_probes_bad = True
+    merged_subtitles = {}
     timed_out = False
     hint = ""
     for attempt_index, (player_clients, timeout) in enumerate(ATTEMPTS):
@@ -1237,6 +1358,7 @@ def resolve(url, quality_height):
         result = _parse_result(proc, quality_height)
         if result is None:
             continue
+        _merge_subtitles(merged_subtitles, result.get("subtitles"))
         if best_result is None or _result_score(result) > _result_score(best_result):
             best_result = result
 
@@ -1273,6 +1395,11 @@ def resolve(url, quality_height):
             message += " " + hint
         return fail(message)
 
+    if merged_subtitles:
+        best_result["subtitles"] = sorted(
+            merged_subtitles.values(),
+            key=lambda sub: (bool(sub.get("auto")), sub.get("language") or ""),
+        )
     best_result.pop("_height", None)
     best_result.pop("_available_height", None)
     if hint:
@@ -1343,12 +1470,18 @@ def main():
     action = request.get("action")
     if action == "setup":
         return setup_tools()
-    if action != "resolve":
+    if action not in ("resolve", "subtitle"):
         return fail("Unsupported action.")
 
     url = (request.get("url") or "").strip()
     if not url.lower().startswith(("http://", "https://")):
         return fail("This link is not supported.")
+    if action == "subtitle":
+        return fetch_subtitle(
+            url,
+            (request.get("language") or "").strip(),
+            bool(request.get("auto")),
+        )
 
     try:
         quality_height = int(request.get("qualityHeight") or 0)

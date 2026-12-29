@@ -136,7 +136,7 @@ FIXTURE_INFO = {
     ],
     "subtitles": {
         "en": [
-            {"ext": "vtt", "url": "https://example.invalid/en.vtt", "name": "English"}
+            {"ext": "srt", "url": "https://example.invalid/en.srt", "name": "English", "impersonate": True}
         ]
     },
     "automatic_captions": {
@@ -469,8 +469,107 @@ def test_fixture():
     if missing.get("message") != MISSING_MESSAGE:
         raise AssertionError("unexpected missing-tool answer: %r" % missing)
     print("fixture: missing yt-dlp message OK")
+    test_subtitle_download()
     test_managed_tools()
     print("FIXTURE TEST PASSED")
+
+
+
+def test_subtitle_download():
+    # Manual tracks marked impersonate must be flagged for the app, and
+    # the subtitle action must download through yt-dlp itself (a plain
+    # app fetch of the timedtext URL can return an empty body).
+    subs = plugin.collect_subtitles(FIXTURE_INFO)
+    manual = [s for s in subs if not s["auto"]]
+    if not manual or manual[0].get("impersonate") is not True:
+        raise AssertionError("manual subtitle impersonate flag lost: %r" % subs)
+    auto = [s for s in subs if s["auto"]]
+    if not auto or auto[0].get("impersonate") is not False:
+        raise AssertionError("auto subtitle impersonate flag wrong: %r" % subs)
+
+    command = plugin.build_subtitle_command(
+        "yt-dlp", "https://www.youtube.com/watch?v=x", "ar", False,
+        "/tmp/subtitle.%(ext)s", None, ("deno", "/tmp/deno"),
+    )
+    for argument in ("--skip-download", "--write-subs", "--sub-langs", "ar",
+                     "--sub-format", "srt", "--js-runtimes", "deno:/tmp/deno"):
+        if argument not in command:
+            raise AssertionError("subtitle command missing %r: %r" % (argument, command))
+    if "--write-auto-subs" in command:
+        raise AssertionError("manual download must not use --write-auto-subs")
+    auto_command = plugin.build_subtitle_command(
+        "yt-dlp", "https://www.youtube.com/watch?v=x", "en", True,
+        "/tmp/subtitle.%(ext)s",
+    )
+    if "--write-auto-subs" not in auto_command or "--write-subs" in auto_command:
+        raise AssertionError("auto download flags wrong: %r" % auto_command)
+
+    # End to end with a fake yt-dlp that writes an SRT file, like the
+    # real --write-subs does.
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = os.path.join(tmp, "yt-dlp")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "template = sys.argv[sys.argv.index('-o') + 1]\n"
+                "lang = sys.argv[sys.argv.index('--sub-langs') + 1]\n"
+                "path = template.replace('%(ext)s', lang + '.srt')\n"
+                "with open(path, 'w', encoding='utf-8') as out:\n"
+                "    out.write('1\\n00:00:01,000 --> 00:00:02,000\\nHello\\n')\n"
+            )
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        env = dict(os.environ)
+        env["LANGPLAYER_YTDLP_PATH"] = fake
+        env["LANGPLAYER_JS_RUNTIME_PATH"] = "node:" + fake
+        proc = subprocess.run(
+            [sys.executable, PLUGIN],
+            input=json.dumps({
+                "action": "subtitle",
+                "url": "https://www.youtube.com/watch?v=x",
+                "language": "ar",
+                "auto": False,
+            }),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=60, env=env,
+        )
+        answer = json.loads(proc.stdout)
+        if not answer.get("ok") or "-->" not in answer.get("text", ""):
+            raise AssertionError("subtitle action failed: %r %s" % (answer, proc.stderr))
+        if answer.get("language") != "ar" or answer.get("auto") is not False:
+            raise AssertionError("subtitle answer metadata wrong: %r" % answer)
+
+        # A language that could smuggle extra yt-dlp options is refused.
+        proc = subprocess.run(
+            [sys.executable, PLUGIN],
+            input=json.dumps({
+                "action": "subtitle",
+                "url": "https://www.youtube.com/watch?v=x",
+                "language": "en,ar",
+                "auto": False,
+            }),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=60, env=env,
+        )
+        answer = json.loads(proc.stdout)
+        if answer.get("ok"):
+            raise AssertionError("comma language must be refused: %r" % answer)
+    merged = {}
+    plugin._merge_subtitles(merged, [
+        {"language": "en", "auto": False, "url": "manual-en"},
+        {"language": "en", "auto": True, "url": "auto-en"},
+    ])
+    plugin._merge_subtitles(merged, [
+        {"language": "en", "auto": False, "url": "other-manual-en"},
+        {"language": "ar", "auto": False, "url": "manual-ar"},
+    ])
+    if sorted((k, v["url"]) for k, v in merged.items()) != [
+        (("ar", False), "manual-ar"),
+        (("en", False), "manual-en"),
+        (("en", True), "auto-en"),
+    ]:
+        raise AssertionError("subtitle merge across attempts wrong: %r" % merged)
+    print("fixture: subtitle download OK")
 
 
 def test_managed_tools():
