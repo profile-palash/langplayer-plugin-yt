@@ -1099,6 +1099,33 @@ def _subtitle_rank(entry):
     return len(_SUBTITLE_PREFERENCE)
 
 
+def _has_hls_caption_playlist(url):
+    """Direct-loadable HLS caption playlist marker in a caption URL."""
+    url = url or ""
+    return "hls_timedtext_playlist" in url or urlsplit(url).path.lower().endswith(
+        ".m3u8"
+    )
+
+
+def _is_dead_translated(sub):
+    """Auto-translated entry with no direct-loadable playlist.
+
+    Direct metadata only: no entry is probed or downloaded to decide
+    this. A translated track served through the HLS caption playlist
+    loads directly from YouTube and is kept; a tlang-only entry is
+    the on-demand translated download YouTube refuses outside its
+    own player, so it is hidden instead of offered as a dead menu
+    choice (issue #123). Hiding is reversible: if a direct
+    on-demand translated subtitle stream becomes available later,
+    return those entries again.
+    """
+    return (
+        bool(sub.get("auto"))
+        and bool(sub.get("translated"))
+        and not _has_hls_caption_playlist(sub.get("url"))
+    )
+
+
 def _translated_source(entries, language):
     """Original language of an auto-translated caption track, or "".
 
@@ -1107,10 +1134,10 @@ def _translated_source(entries, language):
     ASR language in "lang" and the translation target in "tlang"
     (kind=asr, lang=en, tlang=bn). Those on-demand translated
     downloads can be refused (HTTP 429) even though the original
-    auto captions download fine, so LangPlayer needs to know the
-    track is translated and which language it was translated from:
-    it can then translate the original captions itself instead of
-    leaving the user with a track that never loads (issue #123).
+    auto captions download fine. The marker is used with the HLS
+    playlist marker only: translated languages YouTube serves
+    directly through that playlist are kept, tlang-only languages
+    are hidden (issue #123).
     """
     for entry in entries:
         query = dict(parse_qsl(urlsplit(entry.get("url") or "").query))
@@ -1128,6 +1155,15 @@ def _translated_source(entries, language):
 
 def collect_subtitles(info):
     subtitles = []
+    # Plain names from uploaded tracks, for auto entries whose only
+    # direct entry is an unnamed HLS playlist (label would otherwise
+    # be a raw code such as es-ES or pt-BR in the menu).
+    manual_names = {}
+    for language, entries in (info.get("subtitles") or {}).items():
+        name = next((e.get("name") for e in entries or [] if e.get("name")), "")
+        if name:
+            manual_names[language] = name
+            manual_names.setdefault(re.split(r"[-_]", language, maxsplit=1)[0].lower(), name)
     for key, auto in (("subtitles", False), ("automatic_captions", True)):
         tracks = info.get(key) or {}
         for language in sorted(tracks):
@@ -1135,6 +1171,7 @@ def collect_subtitles(info):
             if not entries:
                 continue
             best = min(entries, key=_subtitle_rank)
+            source = _translated_source(entries, language) if auto else ""
             if auto:
                 # Some auto languages also ride the HLS caption
                 # playlist (the languages with uploaded tracks, plus
@@ -1142,14 +1179,28 @@ def collect_subtitles(info):
                 # YouTube in that language, while the timedtext entry
                 # for the same language is an on-demand translation
                 # download YouTube can refuse (HTTP 429). Prefer the
-                # playlist so those languages load directly.
-                hls = [e for e in entries if "hls_timedtext_playlist" in (e.get("url") or "")]
+                # playlist so those languages load directly. This is
+                # a direct metadata marker only; entries are never
+                # probed or downloaded to test whether they are dead.
+                hls = [e for e in entries if _has_hls_caption_playlist(e.get("url"))]
+                if source and not hls:
+                    # YouTube lists about 159 on-demand translated
+                    # languages, but its own site does not offer them
+                    # in the top-level caption list and refuses most
+                    # of those downloads outside its player. Hide
+                    # tlang-only entries instead of offering dead
+                    # menu choices; manual tracks, original auto
+                    # captions, and HLS-served languages stay.
+                    continue
                 if hls:
                     named = next((e for e in entries if e.get("name")), best)
                     best = dict(hls[0], name=named.get("name"))
             entry = {
                 "language": language,
-                "label": best.get("name") or language,
+                "label": best.get("name")
+                or manual_names.get(language)
+                or manual_names.get(re.split(r"[-_]", language, maxsplit=1)[0].lower())
+                or language,
                 "url": best["url"],
                 "format": (best.get("ext") or "").lower(),
                 "auto": auto,
@@ -1164,11 +1215,9 @@ def collect_subtitles(info):
                 # this flag, so no app update is needed.
                 "impersonate": bool(best.get("impersonate")) or auto,
             }
-            if auto:
-                source = _translated_source(entries, language)
-                if source:
-                    entry["translated"] = True
-                    entry["sourceLanguage"] = source
+            if source:
+                entry["translated"] = True
+                entry["sourceLanguage"] = source
             subtitles.append(entry)
     return subtitles
 
@@ -1267,10 +1316,24 @@ def _merge_subtitles(merged, subtitles):
     must not silently drop subtitle choices the user was offered.
     """
     for sub in subtitles or []:
+        if _is_dead_translated(sub):
+            # Never let a tlang-only translated entry back into the
+            # menu through another resolve attempt. Direct metadata
+            # only; nothing is probed to decide this.
+            continue
         key = (sub.get("language"), bool(sub.get("auto")))
-        if key not in merged:
+        if key not in merged or _is_dead_translated(merged[key]):
             merged[key] = sub
         else:
+            # Prefer the direct HLS playlist entry over a timedtext
+            # entry for the same language, whichever attempt listed
+            # it; the playlist segments load directly in that
+            # language while the timedtext download can be refused.
+            if _has_hls_caption_playlist(sub.get("url")) and not _has_hls_caption_playlist(
+                merged[key].get("url")
+            ):
+                merged[key] = dict(sub)
+                continue
             merged[key] = dict(merged[key])
             if sub.get("impersonate") and not merged[key].get("impersonate"):
                 merged[key]["impersonate"] = True
@@ -1334,12 +1397,13 @@ def subtitle_attempts(auto, translated=False):
     so a failing download reports back instead of leaving the user
     waiting about 100 seconds with no answer (issue #123).
 
-    Auto-translated tracks (Bangla, Hindi, ... from English ASR) get
-    one attempt only: YouTube's on-demand translated download can be
-    refused outright (HTTP 429, verified live across clients and
-    formats) while the original auto captions work, and LangPlayer
-    falls back to translating those itself. Burning three attempts
-    first only makes the user wait and burns rate limit.
+    Kept auto-translated tracks (direct HLS playlist) get one
+    plugin-download attempt only if that playlist comes back empty:
+    YouTube's on-demand translated download can be refused outright
+    (HTTP 429, verified live across clients and formats) while the
+    original auto captions work. Dead tlang-only tracks are hidden
+    at resolve time, not tried. Burning three attempts first only
+    makes the user wait and burns rate limit.
     """
     if auto and translated:
         return ((None, 30),)

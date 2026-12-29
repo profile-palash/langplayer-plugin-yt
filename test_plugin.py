@@ -137,7 +137,13 @@ FIXTURE_INFO = {
     "subtitles": {
         "en": [
             {"ext": "srt", "url": "https://example.invalid/en.srt", "name": "English", "impersonate": True}
-        ]
+        ],
+        "bn": [
+            {"ext": "srt", "url": "https://example.invalid/bn.srt", "name": "Bangla", "impersonate": True}
+        ],
+        "es-ES": [
+            {"ext": "srt", "url": "https://example.invalid/es-es.srt", "name": "Spanish (Spain)", "impersonate": True}
+        ],
     },
     "automatic_captions": {
         "en": [
@@ -153,6 +159,15 @@ FIXTURE_INFO = {
         "es": [
             {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&tlang=es&kind=asr&fmt=srt", "name": "Spanish"},
             {"ext": "vtt", "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/x/playlist/index.m3u8"},
+        ],
+        "ar": [
+            {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&tlang=ar&kind=asr&fmt=srt", "name": "Arabic"},
+            {"ext": "vtt", "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/y/playlist/index.m3u8"},
+        ],
+        # Unnamed HLS-only auto track: label comes from the uploaded
+        # track name, not the raw language code.
+        "es-ES": [
+            {"ext": "vtt", "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/z/playlist/index.m3u8"},
         ],
     },
 }
@@ -502,25 +517,32 @@ def test_subtitle_download():
     # already honours the flag, so this is a plugin-only fix.
     if not auto or auto[0].get("impersonate") is not True:
         raise AssertionError("auto subtitle impersonate flag wrong: %r" % subs)
-    # Auto-translated tracks (every language YouTube translates the
-    # original ASR captions into, not only Bangla) must be flagged
-    # with their original language: their on-demand download can be
-    # refused while the original auto captions work, and LangPlayer
-    # then translates the original itself (issue #123). The original
-    # auto track itself is not translated.
+    # Dead auto-translated tracks are hidden by direct metadata
+    # only: Bangla/Hindi here are tlang-only on-demand translations
+    # with no HLS caption playlist, the class YouTube refuses
+    # outside its own player and does not offer in its top-level
+    # caption list. No entry is probed or downloaded to decide.
+    # Manual Bangla and the original auto English track stay.
     by_language = {(s["language"], s["auto"]): s for s in subs}
     for target in ("bn", "hi"):
-        track = by_language.get((target, True)) or {}
-        if track.get("translated") is not True or track.get("sourceLanguage") != "en":
-            raise AssertionError("auto-translated %s flag wrong: %r" % (target, subs))
+        if (target, True) in by_language:
+            raise AssertionError("dead auto-translated %s must be hidden: %r" % (target, subs))
+    if ("bn", False) not in by_language:
+        raise AssertionError("manual Bangla must stay: %r" % subs)
     if by_language[("en", True)].get("translated"):
         raise AssertionError("original auto track must not be translated: %r" % subs)
-    # A language with an HLS caption playlist must offer that
-    # playlist: its segments are served directly in that language,
-    # while the timedtext entry is the refused on-demand translation.
-    es = by_language.get(("es", True)) or {}
-    if "hls_timedtext_playlist" not in (es.get("url") or "") or es.get("label") != "Spanish":
-        raise AssertionError("auto HLS playlist must be preferred: %r" % subs)
+    # A translated language with an HLS caption playlist stays and
+    # must offer that playlist: its segments are served directly in
+    # that language, while the timedtext entry is the refused
+    # on-demand translation.
+    for target, label in (("es", "Spanish"), ("ar", "Arabic")):
+        track = by_language.get((target, True)) or {}
+        if "hls_timedtext_playlist" not in (track.get("url") or "") or track.get("label") != label:
+            raise AssertionError("auto HLS playlist must be preferred for %s: %r" % (target, subs))
+        if track.get("translated") is not True or track.get("sourceLanguage") != "en":
+            raise AssertionError("kept auto-translated %s flag wrong: %r" % (target, subs))
+    if by_language.get(("es-ES", True), {}).get("label") != "Spanish (Spain)":
+        raise AssertionError("unnamed HLS auto label must be plain: %r" % subs)
     if plugin.subtitle_languages("en-orig", True) != ["en-orig", "en"]:
         raise AssertionError("en-orig variants wrong")
     if plugin.subtitle_languages("en", True) != ["en", "en-orig"]:
@@ -601,26 +623,44 @@ def test_subtitle_download():
     plugin._merge_subtitles(merged, [
         {"language": "en", "auto": False, "url": "manual-en"},
         {"language": "en", "auto": True, "url": "auto-en"},
+        # Timedtext first for Spanish/Arabic; HLS must win either way.
+        {"language": "es", "auto": True,
+         "url": "https://example.invalid/timedtext?lang=en&tlang=es",
+         "translated": True, "sourceLanguage": "en"},
+        {"language": "ar", "auto": True,
+         "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/y/playlist/index.m3u8",
+         "translated": True, "sourceLanguage": "en"},
     ])
     plugin._merge_subtitles(merged, [
         {"language": "en", "auto": False, "url": "other-manual-en"},
         {"language": "ar", "auto": False, "url": "manual-ar"},
         {"language": "en", "auto": True, "url": "auto-en-2", "impersonate": True},
-        {"language": "bn", "auto": True, "url": "auto-bn"},
-    ])
-    plugin._merge_subtitles(merged, [
-        {"language": "bn", "auto": True, "url": "auto-bn-2",
+        {"language": "es", "auto": True,
+         "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/x/playlist/index.m3u8",
+         "translated": True, "sourceLanguage": "en"},
+        {"language": "ar", "auto": True,
+         "url": "https://example.invalid/timedtext?lang=en&tlang=ar",
+         "translated": True, "sourceLanguage": "en"},
+        # Dead tlang-only entries never re-enter through merging.
+        {"language": "bn", "auto": True,
+         "url": "https://example.invalid/timedtext?lang=en&tlang=bn",
+         "translated": True, "sourceLanguage": "en"},
+        {"language": "hi", "auto": True,
+         "url": "https://example.invalid/timedtext?lang=en&tlang=hi",
          "translated": True, "sourceLanguage": "en"},
     ])
     if not merged[("en", True)].get("impersonate"):
         raise AssertionError("merge must keep impersonate flag: %r" % merged)
-    if not merged[("bn", True)].get("translated") or merged[("bn", True)].get("sourceLanguage") != "en":
-        raise AssertionError("merge must keep translated flag/source: %r" % merged)
+    if ("bn", True) in merged or ("hi", True) in merged:
+        raise AssertionError("merge must hide dead translated entries: %r" % merged)
     if sorted((k, v["url"]) for k, v in merged.items()) != [
         (("ar", False), "manual-ar"),
-        (("bn", True), "auto-bn"),
+        (("ar", True),
+         "https://example.invalid/api/manifest/hls_timedtext_playlist/y/playlist/index.m3u8"),
         (("en", False), "manual-en"),
         (("en", True), "auto-en"),
+        (("es", True),
+         "https://example.invalid/api/manifest/hls_timedtext_playlist/x/playlist/index.m3u8"),
     ]:
         raise AssertionError("subtitle merge across attempts wrong: %r" % merged)
     # Auto attempts only use clients that carry auto-generated
@@ -638,9 +678,10 @@ def test_subtitle_download():
         raise AssertionError("auto subtitle budget too long: %r" % (auto_attempts,))
     if plugin.subtitle_attempts(False)[0][0] != "android_vr":
         raise AssertionError("manual subtitle attempts must stay android_vr first")
-    # Auto-translated tracks get one attempt, then LangPlayer's
-    # translate-the-original fallback takes over instead of the user
-    # waiting through refused downloads (issue #123).
+    # Kept auto-translated tracks (direct HLS playlist) get one
+    # plugin-download attempt if that playlist comes back empty,
+    # instead of the user waiting through refused downloads
+    # (issue #123). Dead tlang-only tracks are hidden, not tried.
     if plugin.subtitle_attempts(True, translated=True) != ((None, 30),):
         raise AssertionError("translated auto attempts must fail fast: %r"
                              % (plugin.subtitle_attempts(True, translated=True),))
