@@ -6,6 +6,13 @@
   answer instead of trying a client combination that never carries
   auto-generated captions: only clients that actually have them are
   tried, within a shorter total wait.
+- Auto-translated subtitle tracks (Bangla, Hindi and every other
+  language YouTube translates the original auto captions into) are
+  now marked with their original language and tried directly once
+  only: when YouTube refuses that on-demand translated download,
+  repeating it only makes the user wait before the same clear
+  failure. Where YouTube serves the language through its HLS caption
+  playlist, that direct playlist is used instead.
 
 ## 1.0.5
 

@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -1099,6 +1099,33 @@ def _subtitle_rank(entry):
     return len(_SUBTITLE_PREFERENCE)
 
 
+def _translated_source(entries, language):
+    """Original language of an auto-translated caption track, or "".
+
+    YouTube lists every auto-translated language (Bangla, Hindi, ...)
+    as an automatic caption whose timedtext URL carries the original
+    ASR language in "lang" and the translation target in "tlang"
+    (kind=asr, lang=en, tlang=bn). Those on-demand translated
+    downloads can be refused (HTTP 429) even though the original
+    auto captions download fine, so LangPlayer needs to know the
+    track is translated and which language it was translated from:
+    it can then translate the original captions itself instead of
+    leaving the user with a track that never loads (issue #123).
+    """
+    for entry in entries:
+        query = dict(parse_qsl(urlsplit(entry.get("url") or "").query))
+        source = (query.get("lang") or "").strip()
+        target = (query.get("tlang") or "").strip()
+        if not source or not target:
+            continue
+        if re.split(r"[-_]", source, maxsplit=1)[0].lower() == re.split(
+            r"[-_]", target, maxsplit=1
+        )[0].lower():
+            continue
+        return source
+    return ""
+
+
 def collect_subtitles(info):
     subtitles = []
     for key, auto in (("subtitles", False), ("automatic_captions", True)):
@@ -1108,25 +1135,41 @@ def collect_subtitles(info):
             if not entries:
                 continue
             best = min(entries, key=_subtitle_rank)
-            subtitles.append(
-                {
-                    "language": language,
-                    "label": best.get("name") or language,
-                    "url": best["url"],
-                    "format": (best.get("ext") or "").lower(),
-                    "auto": auto,
-                    # Tracks the app must not fetch directly: manual
-                    # timedtext URLs are marked impersonate by yt-dlp,
-                    # and auto-generated HLS segment URLs are the same
-                    # timedtext endpoints -- a plain app fetch can get
-                    # an empty body on some networks while the track
-                    # is listed. Flagging both makes the app ask this
-                    # plugin to download the track itself (action
-                    # "subtitle"); shipped LangPlayer already honours
-                    # this flag, so no app update is needed.
-                    "impersonate": bool(best.get("impersonate")) or auto,
-                }
-            )
+            if auto:
+                # Some auto languages also ride the HLS caption
+                # playlist (the languages with uploaded tracks, plus
+                # the original). Its segments are served directly by
+                # YouTube in that language, while the timedtext entry
+                # for the same language is an on-demand translation
+                # download YouTube can refuse (HTTP 429). Prefer the
+                # playlist so those languages load directly.
+                hls = [e for e in entries if "hls_timedtext_playlist" in (e.get("url") or "")]
+                if hls:
+                    named = next((e for e in entries if e.get("name")), best)
+                    best = dict(hls[0], name=named.get("name"))
+            entry = {
+                "language": language,
+                "label": best.get("name") or language,
+                "url": best["url"],
+                "format": (best.get("ext") or "").lower(),
+                "auto": auto,
+                # Tracks the app must not fetch directly: manual
+                # timedtext URLs are marked impersonate by yt-dlp,
+                # and auto-generated HLS segment URLs are the same
+                # timedtext endpoints -- a plain app fetch can get
+                # an empty body on some networks while the track
+                # is listed. Flagging both makes the app ask this
+                # plugin to download the track itself (action
+                # "subtitle"); shipped LangPlayer already honours
+                # this flag, so no app update is needed.
+                "impersonate": bool(best.get("impersonate")) or auto,
+            }
+            if auto:
+                source = _translated_source(entries, language)
+                if source:
+                    entry["translated"] = True
+                    entry["sourceLanguage"] = source
+            subtitles.append(entry)
     return subtitles
 
 
@@ -1227,8 +1270,17 @@ def _merge_subtitles(merged, subtitles):
         key = (sub.get("language"), bool(sub.get("auto")))
         if key not in merged:
             merged[key] = sub
-        elif sub.get("impersonate") and not merged[key].get("impersonate"):
-            merged[key] = dict(merged[key], impersonate=True)
+        else:
+            merged[key] = dict(merged[key])
+            if sub.get("impersonate") and not merged[key].get("impersonate"):
+                merged[key]["impersonate"] = True
+            # One client may list the track without the translated
+            # marker another client carries; keep the marker and the
+            # original language so the one-try direct attempt still works.
+            if sub.get("translated") and not merged[key].get("translated"):
+                merged[key]["translated"] = True
+                if sub.get("sourceLanguage"):
+                    merged[key]["sourceLanguage"] = sub["sourceLanguage"]
     return merged
 
 
@@ -1269,7 +1321,7 @@ def _ensure_ytdlp_and_runtime():
     return ytdlp, js_runtime
 
 
-def subtitle_attempts(auto):
+def subtitle_attempts(auto, translated=False):
     """(player clients, timeout seconds) per subtitle download attempt.
 
     Manual tracks: android_vr answers in a few seconds. It has no
@@ -1281,19 +1333,28 @@ def subtitle_attempts(auto):
     then visionos alone. Budgets are sized from those live timings
     so a failing download reports back instead of leaving the user
     waiting about 100 seconds with no answer (issue #123).
+
+    Auto-translated tracks (Bangla, Hindi, ... from English ASR) get
+    one attempt only: YouTube's on-demand translated download can be
+    refused outright (HTTP 429, verified live across clients and
+    formats) while the original auto captions work, and LangPlayer
+    falls back to translating those itself. Burning three attempts
+    first only makes the user wait and burns rate limit.
     """
+    if auto and translated:
+        return ((None, 30),)
     if auto:
         return ((None, 30), (ATTEMPTS[1][0], 25), ("visionos", 25))
     return (("android_vr", 30), (None, 40), (ATTEMPTS[1][0], 35))
 
 
-def fetch_subtitle(url, language, auto):
+def fetch_subtitle(url, language, auto, translated=False):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", language or ""):
         return fail("Those subtitles are not available.")
     ytdlp, js_runtime = _ensure_ytdlp_and_runtime()
     if not ytdlp:
         return fail(MISSING_MESSAGE)
-    for player_clients, timeout in subtitle_attempts(auto):
+    for player_clients, timeout in subtitle_attempts(auto, translated):
         with tempfile.TemporaryDirectory(prefix="langplayer-subs-") as tmp:
             template = os.path.join(tmp, "subtitle.%(ext)s")
             command = build_subtitle_command(
@@ -1521,6 +1582,7 @@ def main():
             url,
             (request.get("language") or "").strip(),
             bool(request.get("auto")),
+            bool(request.get("translated")),
         )
 
     try:

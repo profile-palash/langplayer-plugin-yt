@@ -141,8 +141,19 @@ FIXTURE_INFO = {
     },
     "automatic_captions": {
         "en": [
-            {"ext": "vtt", "url": "https://example.invalid/en-auto.vtt", "name": "English (auto)"}
-        ]
+            {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&kind=asr&fmt=srt", "name": "English"}
+        ],
+        "bn": [
+            {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&tlang=bn&kind=asr&fmt=srt", "name": "Bangla"}
+        ],
+        "hi": [
+            {"ext": "srv3", "url": "https://example.invalid/timedtext?lang=en&tlang=hi&kind=asr&fmt=srv3", "name": "Hindi"},
+            {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&tlang=hi&kind=asr&fmt=srt", "name": "Hindi"},
+        ],
+        "es": [
+            {"ext": "srt", "url": "https://example.invalid/timedtext?lang=en&tlang=es&kind=asr&fmt=srt", "name": "Spanish"},
+            {"ext": "vtt", "url": "https://example.invalid/api/manifest/hls_timedtext_playlist/x/playlist/index.m3u8"},
+        ],
     },
 }
 
@@ -491,6 +502,25 @@ def test_subtitle_download():
     # already honours the flag, so this is a plugin-only fix.
     if not auto or auto[0].get("impersonate") is not True:
         raise AssertionError("auto subtitle impersonate flag wrong: %r" % subs)
+    # Auto-translated tracks (every language YouTube translates the
+    # original ASR captions into, not only Bangla) must be flagged
+    # with their original language: their on-demand download can be
+    # refused while the original auto captions work, and LangPlayer
+    # then translates the original itself (issue #123). The original
+    # auto track itself is not translated.
+    by_language = {(s["language"], s["auto"]): s for s in subs}
+    for target in ("bn", "hi"):
+        track = by_language.get((target, True)) or {}
+        if track.get("translated") is not True or track.get("sourceLanguage") != "en":
+            raise AssertionError("auto-translated %s flag wrong: %r" % (target, subs))
+    if by_language[("en", True)].get("translated"):
+        raise AssertionError("original auto track must not be translated: %r" % subs)
+    # A language with an HLS caption playlist must offer that
+    # playlist: its segments are served directly in that language,
+    # while the timedtext entry is the refused on-demand translation.
+    es = by_language.get(("es", True)) or {}
+    if "hls_timedtext_playlist" not in (es.get("url") or "") or es.get("label") != "Spanish":
+        raise AssertionError("auto HLS playlist must be preferred: %r" % subs)
     if plugin.subtitle_languages("en-orig", True) != ["en-orig", "en"]:
         raise AssertionError("en-orig variants wrong")
     if plugin.subtitle_languages("en", True) != ["en", "en-orig"]:
@@ -576,11 +606,19 @@ def test_subtitle_download():
         {"language": "en", "auto": False, "url": "other-manual-en"},
         {"language": "ar", "auto": False, "url": "manual-ar"},
         {"language": "en", "auto": True, "url": "auto-en-2", "impersonate": True},
+        {"language": "bn", "auto": True, "url": "auto-bn"},
+    ])
+    plugin._merge_subtitles(merged, [
+        {"language": "bn", "auto": True, "url": "auto-bn-2",
+         "translated": True, "sourceLanguage": "en"},
     ])
     if not merged[("en", True)].get("impersonate"):
         raise AssertionError("merge must keep impersonate flag: %r" % merged)
+    if not merged[("bn", True)].get("translated") or merged[("bn", True)].get("sourceLanguage") != "en":
+        raise AssertionError("merge must keep translated flag/source: %r" % merged)
     if sorted((k, v["url"]) for k, v in merged.items()) != [
         (("ar", False), "manual-ar"),
+        (("bn", True), "auto-bn"),
         (("en", False), "manual-en"),
         (("en", True), "auto-en"),
     ]:
@@ -600,6 +638,12 @@ def test_subtitle_download():
         raise AssertionError("auto subtitle budget too long: %r" % (auto_attempts,))
     if plugin.subtitle_attempts(False)[0][0] != "android_vr":
         raise AssertionError("manual subtitle attempts must stay android_vr first")
+    # Auto-translated tracks get one attempt, then LangPlayer's
+    # translate-the-original fallback takes over instead of the user
+    # waiting through refused downloads (issue #123).
+    if plugin.subtitle_attempts(True, translated=True) != ((None, 30),):
+        raise AssertionError("translated auto attempts must fail fast: %r"
+                             % (plugin.subtitle_attempts(True, translated=True),))
     print("fixture: subtitle download OK")
 
 
