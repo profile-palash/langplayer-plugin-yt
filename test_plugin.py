@@ -484,8 +484,19 @@ def test_subtitle_download():
     if not manual or manual[0].get("impersonate") is not True:
         raise AssertionError("manual subtitle impersonate flag lost: %r" % subs)
     auto = [s for s in subs if s["auto"]]
-    if not auto or auto[0].get("impersonate") is not False:
+    # Auto-generated tracks must also be flagged: their HLS segment
+    # URLs are timedtext endpoints that can return an empty body to a
+    # plain app fetch, so LangPlayer must ask the plugin to download
+    # them itself, exactly like manual tracks. Shipped LangPlayer
+    # already honours the flag, so this is a plugin-only fix.
+    if not auto or auto[0].get("impersonate") is not True:
         raise AssertionError("auto subtitle impersonate flag wrong: %r" % subs)
+    if plugin.subtitle_languages("en-orig", True) != ["en-orig", "en"]:
+        raise AssertionError("en-orig variants wrong")
+    if plugin.subtitle_languages("en", True) != ["en", "en-orig"]:
+        raise AssertionError("en variants wrong")
+    if plugin.subtitle_languages("ar", False) != ["ar"]:
+        raise AssertionError("manual language must stay exact")
 
     command = plugin.build_subtitle_command(
         "yt-dlp", "https://www.youtube.com/watch?v=x", "ar", False,
@@ -503,6 +514,8 @@ def test_subtitle_download():
     )
     if "--write-auto-subs" not in auto_command or "--write-subs" in auto_command:
         raise AssertionError("auto download flags wrong: %r" % auto_command)
+    if "en,en-orig" not in auto_command:
+        raise AssertionError("auto command must ask both spellings: %r" % auto_command)
 
     # End to end with a fake yt-dlp that writes an SRT file, like the
     # real --write-subs does.
@@ -562,7 +575,10 @@ def test_subtitle_download():
     plugin._merge_subtitles(merged, [
         {"language": "en", "auto": False, "url": "other-manual-en"},
         {"language": "ar", "auto": False, "url": "manual-ar"},
+        {"language": "en", "auto": True, "url": "auto-en-2", "impersonate": True},
     ])
+    if not merged[("en", True)].get("impersonate"):
+        raise AssertionError("merge must keep impersonate flag: %r" % merged)
     if sorted((k, v["url"]) for k, v in merged.items()) != [
         (("ar", False), "manual-ar"),
         (("en", False), "manual-en"),
