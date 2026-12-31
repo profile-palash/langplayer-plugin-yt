@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.7
+
+- The release zip now includes the plugin licence (LICENSE) and
+  third-party notices for the tools downloaded on first use. No
+  behaviour change.
+
 ## 1.0.6
 
 - Auto-generated subtitle downloads give up sooner with a clear

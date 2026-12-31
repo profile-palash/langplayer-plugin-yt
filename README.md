@@ -56,7 +56,8 @@ example `node:/usr/local/bin/node`.
 Download `langplayer-ytdlp-plugin.zip` from the
 [latest release](https://github.com/profile-palash/langplayer-plugin-yt/releases/latest)
 and install it from LangPlayer's plugin settings. The zip contains the
-manifest, plugin code, tool version/checksum pins, and this README;
+manifest, plugin code, tool version/checksum pins, this README, the
+plugin licence and third-party notices;
 platform executables are downloaded only when needed.
 
 The desktop currently extracts plugin packages but does not execute an
@@ -123,7 +124,8 @@ Made by Palash, the author of LangPlayer.
 
 ## License
 
-The plugin is MIT licensed; see [LICENSE](LICENSE). yt-dlp is Unlicense
+The plugin is MIT licensed; see [LICENSE](LICENSE), included in
+the release zip together with [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). yt-dlp is Unlicense
 licensed, and its executable release also contains ISC-licensed code and
 PyInstaller-bundled components covered by notices in yt-dlp's
 `THIRD_PARTY_LICENSES.txt`. Deno is MIT licensed. The plugin is separate
