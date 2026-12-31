@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the LangPlayer YouTube plugin release package.
 
-Zips plugin.json + main.py + README.md into langplayer-ytdlp-plugin.zip
+Zips plugin.json + main.py + tools.json + README.md + LICENSE +
+THIRD-PARTY-NOTICES.md into langplayer-ytdlp-plugin.zip
 and writes latest.json with the version, the GitHub release download URL
 and the zip's SHA-256, so LangPlayer can check for and verify updates.
 
@@ -26,7 +27,8 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ZIP_NAME = "langplayer-ytdlp-plugin.zip"
-PACKAGE_FILES = ["plugin.json", "main.py", "tools.json", "README.md"]
+PACKAGE_FILES = ["plugin.json", "main.py", "tools.json", "README.md",
+                 "LICENSE", "THIRD-PARTY-NOTICES.md"]
 DOWNLOAD_URL = (
     "https://github.com/profile-palash/langplayer-plugin-yt"
     "/releases/download/v{version}/" + ZIP_NAME
