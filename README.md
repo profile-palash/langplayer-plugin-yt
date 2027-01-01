@@ -130,3 +130,10 @@ licensed, and its executable release also contains ISC-licensed code and
 PyInstaller-bundled components covered by notices in yt-dlp's
 `THIRD_PARTY_LICENSES.txt`. Deno is MIT licensed. The plugin is separate
 from the LangPlayer app.
+
+## Add-on contract
+
+`plugin.json` declares this add-on's category, capabilities,
+languages/hosts, sign-in needs, setup and settings schema version 2
+for LangPlayer's pluggable add-on core. The older fields stay, so
+LangPlayer 0.1.16 keeps working with it.
