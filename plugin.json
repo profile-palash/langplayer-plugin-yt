@@ -1,1 +1,46 @@
-{"apiVersion":1,"author":"Palash","entry":{"file":"main.py","type":"python"},"hosts":["youtube.com","*.youtube.com","youtu.be","youtube-nocookie.com","*.youtube-nocookie.com"],"id":"io.github.profile_palash.langplayer.ytdlp","name":"YouTube","permissions":["network","run-external-tool"],"updateUrl":"https://raw.githubusercontent.com/profile-palash/langplayer-plugin-yt/main/latest.json","version":"1.0.7"}
+{
+  "aliases": [
+    "youtube"
+  ],
+  "apiVersion": 1,
+  "authCapability": {
+    "type": "none",
+    "userKey": false
+  },
+  "author": "Palash",
+  "capabilities": [
+    "video-source",
+    "subtitle-tracks",
+    "setup-download",
+    "online"
+  ],
+  "category": "Video sources",
+  "entry": {
+    "file": "main.py",
+    "type": "python"
+  },
+  "hosts": [
+    "youtube.com",
+    "*.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "*.youtube-nocookie.com"
+  ],
+  "id": "io.github.profile_palash.langplayer.ytdlp",
+  "languages": [
+    "*"
+  ],
+  "manifestVersion": 2,
+  "name": "YouTube",
+  "permissions": [
+    "network",
+    "run-external-tool"
+  ],
+  "replaces": [],
+  "settings": [],
+  "settingsSchemaVersion": 2,
+  "setup": true,
+  "type": "source",
+  "updateUrl": "https://raw.githubusercontent.com/profile-palash/langplayer-plugin-yt/main/latest.json",
+  "version": "1.0.8"
+}
