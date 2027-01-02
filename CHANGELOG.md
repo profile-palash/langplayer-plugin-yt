@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.9 - 2027-01-02
+
+- Deno is now a shared runtime (desktop issue #263): the plugin declares
+  `"sharedRuntimes": ["deno"]` and uses one pinned Deno 2.9.10 copy from
+  the desktop's shared-runtime directory (`LANGPLAYER_SHARED_RUNTIME_DIR`,
+  falling back to `shared-runtimes` next to `plugin-data` on older
+  desktops) instead of keeping a private copy. An existing shared copy
+  is used with no download; an existing private copy of the pinned
+  version is moved into the shared directory; otherwise the official
+  pinned zip is downloaded and SHA-256 verified as before. The private
+  duplicate is deleted once the shared copy is ready.
+- The weekly inline update check now covers yt-dlp only. Deno no longer
+  auto-updates; its pin only changes with a plugin release, so all
+  add-ons keep sharing the one copy.
+
 ## 1.0.8 - 2027-01-01
 
 - Manifest-only update for LangPlayer's pluggable add-on core: this

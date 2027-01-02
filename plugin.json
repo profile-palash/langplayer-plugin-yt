@@ -40,7 +40,10 @@
   "settings": [],
   "settingsSchemaVersion": 2,
   "setup": true,
+  "sharedRuntimes": [
+    "deno"
+  ],
   "type": "source",
   "updateUrl": "https://raw.githubusercontent.com/profile-palash/langplayer-plugin-yt/main/latest.json",
-  "version": "1.0.8"
+  "version": "1.0.9"
 }
