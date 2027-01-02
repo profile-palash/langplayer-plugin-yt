@@ -855,64 +855,73 @@ def test_managed_tools():
 
         data_dir = os.path.join(tmp, "state")
         os.makedirs(data_dir)
+        # Sentinel private Deno: the weekly update check must not touch it
+        # (Deno is pinned/shared; only yt-dlp auto-updates).
+        deno_sentinel = os.path.join(data_dir, "deno")
+        with open(deno_sentinel, "wb") as fh:
+            fh.write(b"pinned deno sentinel")
         state = {
             "last_check": time.time(),
             "versions": {"yt-dlp": "2026.12.12", "deno": "2.9.10"},
         }
         plugin._write_state(data_dir, state)
         with mock.patch.object(plugin, "_api_release") as api:
-            plugin._check_updates(data_dir, "yt-dlp_linux", None)
+            plugin._check_updates(data_dir, "yt-dlp_linux")
             if api.called:
                 raise AssertionError("weekly release check ran before it was due")
         state["last_check"] = time.time() - plugin.WEEK - 1
         plugin._write_state(data_dir, state)
-        releases = [
-            {"tag_name": "2026.12.12", "assets": []},
-            {"tag_name": "v2.9.9", "assets": []},
-        ]
-        with mock.patch.object(plugin, "_api_release", side_effect=releases) as api:
+        with mock.patch.object(
+            plugin, "_api_release",
+            return_value={"tag_name": "2026.12.12", "assets": []},
+        ) as api:
             with mock.patch.object(plugin, "_update_asset") as update:
-                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                plugin._check_updates(data_dir, "yt-dlp_linux", budget=8)
                 if update.called:
                     raise AssertionError("update attempted a same-version or downgrade")
+                if [call.args[0] for call in api.call_args_list] != ["yt-dlp/yt-dlp"]:
+                    raise AssertionError("weekly check queried a tool other than yt-dlp")
                 if any(call.kwargs.get("timeout", 99) > 4 for call in api.call_args_list):
                     raise AssertionError("inline release request timeout was not short")
 
         state["last_check"] = time.time() - plugin.WEEK - 1
         plugin._write_state(data_dir, state)
-        releases = [
-            {"tag_name": "2026.12.13", "assets": []},
-            {"tag_name": "v2.9.11", "assets": []},
-        ]
-        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+        with mock.patch.object(
+            plugin, "_api_release",
+            return_value={"tag_name": "2026.12.13", "assets": []},
+        ) as api:
             with mock.patch.object(plugin, "_update_asset") as update:
-                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
-                if update.call_count != 2:
-                    raise AssertionError("newer verified releases were not updated inline")
+                plugin._check_updates(data_dir, "yt-dlp_linux", budget=8)
+                if update.call_count != 1:
+                    raise AssertionError("newer verified yt-dlp was not updated inline")
+                if [call.args[0] for call in api.call_args_list] != ["yt-dlp/yt-dlp"]:
+                    raise AssertionError("weekly check queried Deno releases")
         state = plugin._read_state(data_dir)
-        if state["versions"] != {"yt-dlp": "2026.12.13", "deno": "2.9.11"}:
-            raise AssertionError("successful inline updates did not record new versions")
+        if state["versions"] != {"yt-dlp": "2026.12.13", "deno": "2.9.10"}:
+            raise AssertionError("inline update changed the pinned Deno version")
+        with open(deno_sentinel, "rb") as fh:
+            if fh.read() != b"pinned deno sentinel":
+                raise AssertionError("weekly update check touched Deno")
         state["last_check"] = time.time() - plugin.WEEK - 1
         state["versions"] = {"yt-dlp": "2026.12.12", "deno": "2.9.10"}
         plugin._write_state(data_dir, state)
-        releases = [
-            {"tag_name": "2026.12.13", "assets": []},
-            {"tag_name": "v2.9.11", "assets": []},
-        ]
         update_calls = []
-        def timeout_update(tool, asset, _target, _release, deadline):
-            update_calls.append((tool, asset, deadline))
+        def timeout_update(asset, _target, _release, deadline):
+            update_calls.append((asset, deadline))
             raise TimeoutError("simulated time budget exhausted")
-        with mock.patch.object(plugin, "_api_release", side_effect=releases):
+        with mock.patch.object(
+            plugin, "_api_release",
+            return_value={"tag_name": "2026.12.13", "assets": []},
+        ):
             with mock.patch.object(plugin, "_update_asset", side_effect=timeout_update):
-                plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+                plugin._check_updates(data_dir, "yt-dlp_linux", budget=8)
         retry_state = plugin._read_state(data_dir)
-        if len(update_calls) != 2 or retry_state.get("retry_after", 0) <= time.time():
+        if len(update_calls) != 1 or retry_state.get("retry_after", 0) <= time.time():
             raise AssertionError("failed inline update was not throttled daily")
         if retry_state["versions"] != state["versions"]:
             raise AssertionError("failed update changed recorded tool versions")
         with mock.patch.object(plugin, "_api_release") as api:
-            plugin._check_updates(data_dir, "yt-dlp_linux", "deno.zip", budget=8)
+            plugin._check_updates(data_dir, "yt-dlp_linux", budget=8)
             if api.called:
                 raise AssertionError("failed inline update was retried before one day")
         release = {
@@ -923,7 +932,6 @@ def test_managed_tools():
             with mock.patch.object(plugin, "_download") as download:
                 try:
                     plugin._update_asset(
-                        "yt-dlp",
                         "yt-dlp_linux",
                         os.path.join(data_dir, "yt-dlp"),
                         release,
@@ -937,6 +945,178 @@ def test_managed_tools():
         source = inspect.getsource(plugin)
         if any(token in source for token in ("Popen", "start_new_session", "DETACHED_PROCESS", "--update-tools")):
             raise AssertionError("plugin contains a background updater process")
+
+        # --- Shared Deno (desktop #263) ---
+        deno_asset = "deno-x86_64-unknown-linux-gnu.zip"
+        real_pins = plugin._read_pins()
+        if real_pins["deno"]["version"] != "2.9.10":
+            raise AssertionError("Deno pin is not 2.9.10")
+        if real_pins["deno"]["repository"] != "denoland/deno":
+            raise AssertionError("Deno pin is not the official repository")
+
+        def write_executable(path, content=b"#!/bin/sh\n"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(content)
+            os.chmod(path, 0o755)
+            return path
+
+        def private_duplicates(data):
+            return [
+                os.path.join(data, name)
+                for name in ("deno", "deno.exe", "deno.old", "deno.exe.old")
+            ]
+
+        # Path derivation: desktop env wins; data override derives a
+        # sibling shared-runtimes (test isolation); neither falls back to
+        # ../../shared-runtimes from the plugin folder.
+        shared_root = os.path.join(tmp, "desktop-shared")
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": shared_root,
+            "LANGPLAYER_YT_PLUGIN_DATA": os.path.join(tmp, "elsewhere"),
+        }, clear=True):
+            if plugin._shared_deno_path(real_pins, deno_asset) != os.path.join(
+                shared_root, "deno", "2.9.10", "deno"
+            ):
+                raise AssertionError("shared Deno path ignores desktop env")
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_YT_PLUGIN_DATA": os.path.join(tmp, "plug", "data"),
+        }, clear=True):
+            if plugin._shared_deno_path(real_pins, deno_asset) != os.path.join(
+                tmp, "plug", "shared-runtimes", "deno", "2.9.10", "deno"
+            ):
+                raise AssertionError("shared Deno path not derived from data override")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            expected = os.path.normpath(os.path.join(
+                plugin.ROOT, "..", "..", "shared-runtimes", "deno", "2.9.10", "deno"
+            ))
+            if plugin._shared_deno_path(real_pins, deno_asset) != expected:
+                raise AssertionError("shared Deno fallback path is wrong")
+
+        # Shared hit: no download, private duplicates removed.
+        hit_data = os.path.join(tmp, "hit-data")
+        hit_shared = write_executable(
+            os.path.join(shared_root, "deno", "2.9.10", "deno"), b"shared deno"
+        )
+        for duplicate in private_duplicates(hit_data):
+            write_executable(duplicate, b"private duplicate")
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": shared_root,
+        }, clear=True):
+            with mock.patch.object(plugin, "_download") as download:
+                with mock.patch.object(plugin, "_pinned_install") as install:
+                    got = plugin._ensure_shared_deno(hit_data, deno_asset, real_pins)
+            if got != hit_shared or download.called or install.called:
+                raise AssertionError("shared Deno hit downloaded or returned wrong path")
+        if any(os.path.exists(path) for path in private_duplicates(hit_data)):
+            raise AssertionError("private Deno duplicates kept after shared hit")
+
+        # Migration: private copy with matching recorded version moves to
+        # shared with no download; duplicates removed.
+        mig_root = os.path.join(tmp, "mig-shared")
+        mig_data = os.path.join(tmp, "mig-data")
+        write_executable(os.path.join(mig_data, "deno"), b"private pinned deno")
+        write_executable(os.path.join(mig_data, "deno.old"), b"old duplicate")
+        plugin._write_state(mig_data, {"versions": {"deno": "2.9.10"}})
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": mig_root,
+        }, clear=True):
+            with mock.patch.object(plugin, "_download") as download:
+                got = plugin._ensure_shared_deno(mig_data, deno_asset, real_pins)
+            if download.called:
+                raise AssertionError("matching private Deno was re-downloaded")
+        if got != os.path.join(mig_root, "deno", "2.9.10", "deno"):
+            raise AssertionError("migrated Deno landed outside the shared dir")
+        with open(got, "rb") as fh:
+            if fh.read() != b"private pinned deno" or not os.access(got, os.X_OK):
+                raise AssertionError("migrated Deno content/mode is wrong")
+        if any(os.path.exists(path) for path in private_duplicates(mig_data)):
+            raise AssertionError("private Deno duplicates kept after migration")
+
+        # Download: no usable private copy -> official pinned zip, SHA-256
+        # verified, extracted into the shared version dir.
+        zip_path = os.path.join(tmp, "deno-fixture.zip")
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("deno", b"downloaded shared deno")
+        fixture_pins = {"deno": {
+            "repository": "denoland/deno", "version": "2.9.10", "tag": "v2.9.10",
+            "assets": {deno_asset: plugin._sha256(zip_path)},
+        }}
+
+        def fake_zip_download(url, destination, **_kwargs):
+            if url != ("https://github.com/denoland/deno/releases/download/"
+                       "v2.9.10/" + deno_asset):
+                raise AssertionError("Deno download URL is not the official pin: %s" % url)
+            partial = destination + ".part"
+            with open(zip_path, "rb") as source, open(partial, "wb") as target:
+                target.write(source.read())
+            return partial
+
+        dl_root = os.path.join(tmp, "dl-shared")
+        dl_data = os.path.join(tmp, "dl-data")
+        write_executable(os.path.join(dl_data, "deno"), b"stale private deno")
+        plugin._write_state(dl_data, {"versions": {"deno": "2.9.9"}})
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": dl_root,
+        }, clear=True):
+            with mock.patch.object(plugin, "_download", side_effect=fake_zip_download):
+                got = plugin._ensure_shared_deno(dl_data, deno_asset, fixture_pins)
+        with open(got, "rb") as fh:
+            if fh.read() != b"downloaded shared deno" or not os.access(got, os.X_OK):
+                raise AssertionError("downloaded shared Deno content/mode is wrong")
+        if any(os.path.exists(path) for path in private_duplicates(dl_data)):
+            raise AssertionError("private Deno duplicates kept after download")
+
+        # Hash mismatch: rejected, no shared binary, private copy kept
+        # (it is only deleted after the shared copy is ready).
+        bad_pins = {"deno": {
+            "repository": "denoland/deno", "version": "2.9.10", "tag": "v2.9.10",
+            "assets": {deno_asset: "0" * 64},
+        }}
+        bad_root = os.path.join(tmp, "bad-shared")
+        bad_data = os.path.join(tmp, "bad-data")
+        write_executable(os.path.join(bad_data, "deno"), b"stale private deno")
+        plugin._write_state(bad_data, {"versions": {"deno": "2.9.9"}})
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": bad_root,
+        }, clear=True):
+            with mock.patch.object(plugin, "_download", side_effect=fake_zip_download):
+                try:
+                    plugin._ensure_shared_deno(bad_data, deno_asset, bad_pins)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("shared Deno hash mismatch was accepted")
+        if os.path.exists(os.path.join(bad_root, "deno", "2.9.10", "deno")):
+            raise AssertionError("hash-mismatched Deno was installed as shared")
+        if not os.path.exists(os.path.join(bad_data, "deno")):
+            raise AssertionError("private Deno deleted before shared copy was ready")
+
+        # Deno-only setup (user yt-dlp): installs shared, records the pin,
+        # and does not set last_check (that is the yt-dlp weekly check).
+        only_root = os.path.join(tmp, "only-shared")
+        only_data = os.path.join(tmp, "only-data")
+        def fake_deno_install(tool, asset, directory, _pins, *_a, **_k):
+            return write_executable(os.path.join(directory, "deno"), b"shared")
+        with mock.patch.dict(os.environ, {
+            "LANGPLAYER_SHARED_RUNTIME_DIR": only_root,
+            "LANGPLAYER_YT_PLUGIN_DATA": only_data,
+        }, clear=True):
+            with mock.patch.object(
+                plugin, "detected_platform_assets",
+                return_value=("yt-dlp_linux", deno_asset),
+            ):
+                with mock.patch.object(
+                    plugin, "_pinned_install", side_effect=fake_deno_install
+                ):
+                    only_result = plugin._ensure_managed_tools(
+                        True, manage_ytdlp=False, setup_budget=270
+                    )
+        if only_result != (None, os.path.join(only_root, "deno", "2.9.10", "deno")):
+            raise AssertionError("deno-only setup did not return shared Deno")
+        only_state = plugin._read_state(only_data)
+        if only_state.get("versions", {}).get("deno") != "2.9.10" or "last_check" in only_state or "deno_retry_after" in only_state:
+            raise AssertionError("deno-only setup state is wrong: %r" % (only_state,))
 
         setup_data = os.path.join(tmp, "setup-data")
         installed = []
@@ -964,6 +1144,12 @@ def test_managed_tools():
                         second_setup = plugin._ensure_managed_tools(True, setup_budget=270)
         if len(installed) != 2 or first_setup != second_setup:
             raise AssertionError("managed setup was not idempotent")
+        if first_setup[1] != os.path.join(
+            tmp, "shared-runtimes", "deno", "2.9.10", "deno"
+        ):
+            raise AssertionError("setup Deno is not the shared copy: %r" % (first_setup,))
+        if os.path.exists(os.path.join(setup_data, "deno")):
+            raise AssertionError("setup left a private Deno duplicate")
 
         setup_output = io.StringIO()
         with mock.patch.dict(
@@ -1173,9 +1359,14 @@ def test_live(url, managed=False):
                 raise AssertionError("live resolve did not use the managed yt-dlp path")
             _, deno_asset = plugin.detected_platform_assets()
             deno_path = os.path.join(
-                data_dir,
+                tmp, "shared-runtimes", "deno",
+                plugin._read_pins()["deno"]["version"],
                 "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno",
             )
+            if os.path.exists(os.path.join(data_dir, "deno")) or os.path.exists(
+                os.path.join(data_dir, "deno.exe")
+            ):
+                raise AssertionError("managed Deno left a private duplicate")
             if deno_asset and not os.path.isfile(deno_path):
                 raise AssertionError("managed Deno was not installed without a user runtime")
             if deno_asset:
@@ -1190,8 +1381,7 @@ def test_live(url, managed=False):
                 for path in (
                     os.path.join(data_dir, "yt-dlp"),
                     os.path.join(data_dir, "yt-dlp.exe"),
-                    os.path.join(data_dir, "deno"),
-                    os.path.join(data_dir, "deno.exe"),
+                    deno_path,
                 )
                 if os.path.isfile(path)
             }

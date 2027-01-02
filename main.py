@@ -18,7 +18,9 @@ Protocol (apiVersion 1):
 
 Tools are fetched only from their official HTTPS GitHub releases and
 SHA-256 verified before execution. They are stored outside the replaceable
-plugin directory, in per-user app data.
+plugin directory, in per-user app data. yt-dlp is private to this plugin;
+Deno is a pinned shared runtime other add-ons can reuse, so only one copy
+is downloaded.
 """
 
 import hashlib
@@ -71,6 +73,47 @@ def plugin_data_dir():
     return os.path.normpath(
         os.path.join(ROOT, "..", "..", "plugin-data", PLUGIN_ID)
     )
+
+
+def shared_runtime_dir():
+    """Directory holding runtimes shared between add-ons (desktop #263).
+
+    The desktop sets LANGPLAYER_SHARED_RUNTIME_DIR. Without it (older
+    desktop), fall back to ``shared-runtimes`` beside ``plugin-data``,
+    i.e. ``../../shared-runtimes`` from the plugin folder. When the
+    plugin-data directory is overridden (tests), the shared directory is
+    derived as its sibling so tests stay isolated in their temp tree.
+    """
+    override = os.environ.get("LANGPLAYER_SHARED_RUNTIME_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    data_override = os.environ.get("LANGPLAYER_YT_PLUGIN_DATA", "").strip()
+    if data_override:
+        return os.path.join(
+            os.path.dirname(os.path.abspath(data_override)), "shared-runtimes"
+        )
+    return os.path.normpath(os.path.join(ROOT, "..", "..", "shared-runtimes"))
+
+
+def _shared_deno_path(pins, deno_asset):
+    version = pins["deno"]["version"]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        raise ValueError("invalid pinned Deno version")
+    name = "deno.exe" if deno_asset.endswith("windows-msvc.zip") else "deno"
+    return os.path.join(shared_runtime_dir(), "deno", version, name)
+
+
+def _remove_private_deno(data_dir, keep=None):
+    """Delete this plugin's old private Deno copy once the shared one works."""
+    keep = os.path.abspath(keep) if keep else None
+    for name in ("deno", "deno.exe", "deno.old", "deno.exe.old"):
+        path = os.path.join(data_dir, name)
+        if keep and os.path.abspath(path) == keep:
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def platform_assets(system=None, machine=None, libc=None, os_release=""):
@@ -402,6 +445,66 @@ def _pinned_install(tool, asset, data_dir, pins, deadline=None, max_duration=45)
     return target
 
 
+def _migrate_private_deno(data_dir, target, pins):
+    """Copy a private Deno of exactly the pinned version into the shared dir."""
+    private = os.path.join(data_dir, os.path.basename(target))
+    if not _is_executable(private):
+        return False
+    state = _read_state(data_dir)
+    versions = state.get("versions") if isinstance(state, dict) else None
+    if not isinstance(versions, dict) or versions.get("deno") != pins["deno"]["version"]:
+        return False
+    temporary = target + ".migrate.%d" % os.getpid()
+    try:
+        shutil.copyfile(private, temporary)
+        if not target.endswith(".exe"):
+            os.chmod(temporary, 0o755)
+        os.replace(temporary, target)
+    except OSError:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return False
+    return _is_executable(target)
+
+
+def _ensure_shared_deno(data_dir, deno_asset, pins, deadline=None, max_duration=45):
+    """Return the shared pinned Deno, installing it once if needed.
+
+    An existing shared binary (installed by the desktop or another add-on)
+    is used as-is with no download. Otherwise, under a cross-process lock
+    in the shared version directory: recheck, migrate this plugin's old
+    private copy when its recorded version matches the pin, or download
+    the official pinned zip, verify its SHA-256 and extract it atomically
+    into the version directory. The private duplicate is deleted only
+    after the shared copy is ready. Deno never auto-updates; the pin only
+    changes with a plugin release.
+    """
+    target = _shared_deno_path(pins, deno_asset)
+    if _is_executable(target):
+        _remove_private_deno(data_dir, keep=target)
+        return target
+    version_dir = os.path.dirname(target)
+    with _tool_lock(version_dir):
+        if _is_executable(target):
+            _remove_private_deno(data_dir, keep=target)
+            return target
+        if not _migrate_private_deno(data_dir, target, pins):
+            _pinned_install(
+                "deno",
+                deno_asset,
+                version_dir,
+                pins,
+                deadline=deadline,
+                max_duration=max_duration,
+            )
+        if not _is_executable(target):
+            raise RuntimeError("shared Deno setup did not produce an executable")
+        _remove_private_deno(data_dir, keep=target)
+        return target
+
+
 def _api_release(repository, timeout=15):
     request = urllib.request.Request(
         "https://api.github.com/repos/%s/releases/latest" % repository,
@@ -414,18 +517,15 @@ def _api_release(repository, timeout=15):
     return release
 
 
-def _release_checksum(repository, tag, asset, tool, deadline=None):
+def _release_checksum(repository, tag, asset, deadline=None):
+    # Only yt-dlp auto-updates; Deno is pinned (see _ensure_shared_deno).
     if (
-        tool not in OFFICIAL_REPOSITORIES
-        or repository != OFFICIAL_REPOSITORIES[tool]
+        repository != OFFICIAL_REPOSITORIES["yt-dlp"]
         or not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+)+", tag)
         or "/" in asset
     ):
         raise ValueError("invalid official release reference")
-    if tool == "yt-dlp":
-        checksum_asset = "SHA2-256SUMS"
-    else:
-        checksum_asset = asset + ".sha256sum"
+    checksum_asset = "SHA2-256SUMS"
     url = "https://github.com/%s/releases/download/%s/%s" % (
         repository,
         tag,
@@ -444,9 +544,6 @@ def _release_checksum(repository, tag, asset, tool, deadline=None):
             name = fields[-1].lstrip("*")
         elif len(fields) >= 2 and len(fields[0]) == 64:
             digest, name = fields[0], fields[-1].lstrip("*")
-        elif tool == "deno" and line.strip().lower().startswith("hash"):
-            digest = line.split(":", 1)[1].strip()
-            name = asset
         else:
             continue
         if name == asset and len(digest) == 64:
@@ -454,10 +551,9 @@ def _release_checksum(repository, tag, asset, tool, deadline=None):
     raise ValueError("release checksum does not contain selected asset")
 
 
-def _update_asset(tool, asset, target, release, deadline=None):
-    repository = OFFICIAL_REPOSITORIES.get(tool)
-    if not repository:
-        raise ValueError("unknown managed tool")
+def _update_asset(asset, target, release, deadline=None):
+    """Update yt-dlp only; Deno never auto-updates."""
+    repository = OFFICIAL_REPOSITORIES["yt-dlp"]
     tag = release["tag_name"]
     if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+)+", tag):
         raise ValueError("invalid official release tag")
@@ -471,7 +567,7 @@ def _update_asset(tool, asset, target, release, deadline=None):
     expected_api_hash = api_digest.split(":", 1)[1]
     if not re.fullmatch(r"[a-f0-9]{64}", expected_api_hash):
         raise ValueError("release API digest is malformed")
-    expected_file_hash = _release_checksum(repository, tag, asset, tool, deadline)
+    expected_file_hash = _release_checksum(repository, tag, asset, deadline)
     if expected_api_hash != expected_file_hash:
         raise ValueError("release API and checksum file disagree")
     url = "https://github.com/%s/releases/download/%s/%s" % (
@@ -481,19 +577,14 @@ def _update_asset(tool, asset, target, release, deadline=None):
     )
     partial = _download(
         url,
-        target + ".download" if tool == "deno" or asset.endswith(".zip") else target,
+        target + ".download" if asset.endswith(".zip") else target,
         deadline=deadline,
         max_duration=UPDATE_BUDGET,
     )
     _verify_download(partial, expected_api_hash)
     if deadline is not None and time.monotonic() > deadline:
         raise TimeoutError("tool update exceeded its time budget")
-    if tool == "deno":
-        _extract_deno(
-            partial, target, asset.endswith("windows-msvc.zip"), deadline
-        )
-        os.remove(partial)
-    elif asset.endswith(".zip"):
+    if asset.endswith(".zip"):
         _extract_ytdlp(partial, asset, target, deadline)
         os.remove(partial)
     else:
@@ -508,14 +599,22 @@ def _version_key(version):
     return tuple(int(part) for part in version.lstrip("v").split("."))
 
 
-def _check_updates(data_dir, ytdlp_asset, deno_asset, budget=UPDATE_BUDGET):
-    """Check and apply available verified updates inline within a fixed budget."""
+def _check_updates(data_dir, ytdlp_asset, budget=UPDATE_BUDGET):
+    """Weekly verified yt-dlp update check, inline within a fixed budget.
+
+    Deno is deliberately not checked here: it is a pinned shared runtime
+    and only changes when a plugin release bumps the pin, so every add-on
+    keeps using the one shared copy.
+    """
+    if not ytdlp_asset:
+        return True
     state = _read_state(data_dir)
     now = time.time()
     retry_after = _state_time(state, "retry_after")
     if retry_after > now or now - _state_time(state, "last_check") < WEEK:
         return True
     deadline = time.monotonic() + budget
+    failed = False
     try:
         with _tool_lock(data_dir):
             state = _read_state(data_dir)
@@ -523,35 +622,26 @@ def _check_updates(data_dir, ytdlp_asset, deno_asset, budget=UPDATE_BUDGET):
             retry_after = _state_time(state, "retry_after")
             if retry_after > now or now - _state_time(state, "last_check") < WEEK:
                 return True
-            failed = False
-            for tool, asset in (("yt-dlp", ytdlp_asset), ("deno", deno_asset)):
-                if not asset:
-                    continue
+            target = os.path.join(
+                data_dir,
+                "yt-dlp.exe" if ytdlp_asset.endswith(".exe") else "yt-dlp",
+            )
+            try:
                 if time.monotonic() >= deadline:
-                    failed = True
-                    break
-                target = os.path.join(
-                    data_dir, ("yt-dlp.exe" if asset.endswith(".exe") else "yt-dlp")
-                    if tool == "yt-dlp"
-                    else (
-                        "deno.exe"
-                        if asset.endswith("windows-msvc.zip")
-                        else "deno"
-                    )
+                    raise TimeoutError("tool update exceeded its time budget")
+                timeout = max(1, min(2, deadline - time.monotonic()))
+                release = _api_release(
+                    OFFICIAL_REPOSITORIES["yt-dlp"], timeout=timeout
                 )
-                try:
-                    repository = OFFICIAL_REPOSITORIES[tool]
-                    timeout = max(1, min(2, deadline - time.monotonic()))
-                    release = _api_release(repository, timeout=timeout)
-                    version = release["tag_name"].lstrip("v")
-                    current = state.get("versions", {}).get(
-                        tool, _read_pins()[tool]["version"]
-                    )
-                    if _version_key(version) > _version_key(current):
-                        _update_asset(tool, asset, target, release, deadline)
-                        state.setdefault("versions", {})[tool] = version
-                except Exception:
-                    failed = True
+                version = release["tag_name"].lstrip("v")
+                current = state.get("versions", {}).get(
+                    "yt-dlp", _read_pins()["yt-dlp"]["version"]
+                )
+                if _version_key(version) > _version_key(current):
+                    _update_asset(ytdlp_asset, target, release, deadline)
+                    state.setdefault("versions", {})["yt-dlp"] = version
+            except Exception:
+                failed = True
             state["last_check"] = time.time()
             if failed:
                 state["retry_after"] = state["last_check"] + RETRY
@@ -564,7 +654,7 @@ def _check_updates(data_dir, ytdlp_asset, deno_asset, budget=UPDATE_BUDGET):
 
 
 def _cleanup_old_binaries(data_dir):
-    for name in ("yt-dlp.old", "yt-dlp.exe.old", "deno.old", "deno.exe.old"):
+    for name in ("yt-dlp.old", "yt-dlp.exe.old"):
         try:
             os.remove(os.path.join(data_dir, name))
         except OSError:
@@ -584,58 +674,59 @@ def _ensure_managed_tools(
     if not manage_ytdlp:
         if not want_deno or not deno_asset:
             return None, None
-        deno_name = "deno.exe" if deno_asset.endswith("windows-msvc.zip") else "deno"
-        deno_path = os.path.join(data_dir, deno_name)
+        deno_path = _shared_deno_path(pins, deno_asset)
         _cleanup_old_binaries(data_dir)
         if _is_executable(deno_path):
-            _check_updates(data_dir, None, deno_asset)
+            _remove_private_deno(data_dir, keep=deno_path)
             return None, deno_path
         state = _read_state(data_dir)
         if _state_time(state, "deno_retry_after") > time.time():
             return None, None
         try:
-            with _tool_lock(data_dir):
-                _pinned_install(
-                    "deno",
-                    deno_asset,
-                    data_dir,
-                    pins,
-                    deadline=install_deadline,
-                    max_duration=setup_budget,
-                )
+            deno_path = _ensure_shared_deno(
+                data_dir,
+                deno_asset,
+                pins,
+                deadline=install_deadline,
+                max_duration=setup_budget,
+            )
             state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
             state.pop("deno_retry_after", None)
-            state["last_check"] = time.time()
+            # No last_check here: that timestamp is the weekly yt-dlp
+            # update check, and Deno setup must not delay it.
+            os.makedirs(data_dir, exist_ok=True)
             _write_state(data_dir, state)
             return None, deno_path
         except Exception:
             state["deno_retry_after"] = time.time() + RETRY
             try:
+                os.makedirs(data_dir, exist_ok=True)
                 _write_state(data_dir, state)
             except OSError:
                 pass
             return None, deno_path if _is_executable(deno_path) else None
     ytdlp_name = "yt-dlp.exe" if ytdlp_asset.endswith(".exe") else "yt-dlp"
-    deno_name = "deno.exe" if deno_asset and deno_asset.endswith("windows-msvc.zip") else "deno"
     ytdlp_path = os.path.join(data_dir, ytdlp_name)
-    deno_path = os.path.join(data_dir, deno_name) if deno_asset and want_deno else None
+    deno_path = (
+        _shared_deno_path(pins, deno_asset) if deno_asset and want_deno else None
+    )
     _cleanup_old_binaries(data_dir)
     existing_ytdlp = _is_executable(ytdlp_path)
     existing_deno = _is_executable(deno_path) if deno_path else False
+    if existing_deno:
+        _remove_private_deno(data_dir, keep=deno_path)
     if existing_ytdlp:
         if want_deno and not existing_deno and deno_asset:
             state = _read_state(data_dir)
             if _state_time(state, "deno_retry_after") <= time.time():
                 try:
-                    with _tool_lock(data_dir):
-                        _pinned_install(
-                            "deno",
-                            deno_asset,
-                            data_dir,
-                            pins,
-                            deadline=install_deadline,
-                            max_duration=setup_budget,
-                        )
+                    deno_path = _ensure_shared_deno(
+                        data_dir,
+                        deno_asset,
+                        pins,
+                        deadline=install_deadline,
+                        max_duration=setup_budget,
+                    )
                     existing_deno = _is_executable(deno_path)
                     if existing_deno:
                         state.setdefault("versions", {})["deno"] = pins["deno"]["version"]
@@ -646,10 +737,11 @@ def _ensure_managed_tools(
                 except Exception:
                     state["deno_retry_after"] = time.time() + RETRY
                     try:
+                        os.makedirs(data_dir, exist_ok=True)
                         _write_state(data_dir, state)
                     except OSError:
                         pass
-        _check_updates(data_dir, ytdlp_asset, deno_asset if existing_deno else None)
+        _check_updates(data_dir, ytdlp_asset)
         return ytdlp_path, deno_path if existing_deno else None
     try:
         with _tool_lock(data_dir):
@@ -669,16 +761,15 @@ def _ensure_managed_tools(
                 if want_deno and deno_asset and not existing_deno:
                     tasks[
                         executor.submit(
-                            _pinned_install,
-                            "deno",
-                            deno_asset,
+                            _ensure_shared_deno,
                             data_dir,
+                            deno_asset,
                             pins,
                             install_deadline,
                             setup_budget,
                         )
                     ] = "deno"
-                results = {}
+                results = {"deno": deno_path if existing_deno else None}
                 for future, name in tasks.items():
                     try:
                         results[name] = future.result()
@@ -689,6 +780,7 @@ def _ensure_managed_tools(
                 state.setdefault("versions", {})["yt-dlp"] = pins["yt-dlp"]["version"]
                 if results.get("deno"):
                     state["versions"]["deno"] = pins["deno"]["version"]
+                    state.pop("deno_retry_after", None)
                 elif want_deno and deno_asset:
                     state["deno_retry_after"] = time.time() + RETRY
                 state["last_check"] = time.time()
@@ -698,7 +790,6 @@ def _ensure_managed_tools(
         pass
     return (ytdlp_path if _is_executable(ytdlp_path) else None,
             deno_path if deno_path and _is_executable(deno_path) else None)
-
 
 def emit(payload):
     sys.stdout.write(json.dumps(payload) + "\n")
@@ -1611,7 +1702,11 @@ def setup_tools():
     if user_runtime:
         runtime_version = user_runtime[0] + " (user-installed)"
     elif deno_path:
-        runtime_version = versions.get("deno", "managed")
+        # Shared Deno is always the pinned version, whoever installed it.
+        try:
+            runtime_version = _read_pins()["deno"]["version"]
+        except Exception:
+            runtime_version = versions.get("deno", "managed")
     else:
         runtime_version = None
     emit(

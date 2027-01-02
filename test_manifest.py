@@ -19,6 +19,7 @@ class ManifestContractTest(unittest.TestCase):
             self.assertIn(capability, MANIFEST["capabilities"])
         self.assertIn("authCapability", MANIFEST)
         self.assertIn("setup", MANIFEST)
+        self.assertEqual(MANIFEST["sharedRuntimes"], ["deno"])
         self.assertIsInstance(MANIFEST["aliases"], list)
         self.assertIsInstance(MANIFEST["replaces"], list)
         for field in MANIFEST.get("settings", []):
